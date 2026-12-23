@@ -1,0 +1,112 @@
+# Half-Remembered Comments
+
+You read a great comment on Hacker News last year, and now you remember half of it, misspelled.
+Type what you have, and this finds the original by comparing the raw text, without running a neural network.
+It works for any collection of short texts, such as chats, tickets or your own notes.
+
+Here is a made-up comment, planted among real ones and found from a sloppy memory of it.
+Notice that a misspelled word and a missing half of the sentence don't hide it, while the runner-up matches far less of the query.
+
+```text
+Please enter a search query: replaced our mesage queue with one postgres table, nobody was paged since
+- 44% match: We replaced the message queue with a single Postgres table two years ago, and nobody has been paged about it since.
+```
+
+In a terminal, the parts that match are green.
+
+## How It Works
+
+Vector search needs two things: something to store, and a distance between any two of them.
+Usually those are lists of numbers from a neural network, and the angle between them.
+Here the stored thing is the text itself.
+
+The distance slides a short window along your query, then a slightly longer one, and counts how many of those snippets a comment lacks.
+A typo breaks only the few windows that cover it, and the case of the letters doesn't matter.
+The rest of a long comment doesn't count against it, as you never claimed to quote all of it.
+
+Comparing a query with every comment works, but takes longer with each new one.
+USearch instead links every comment to similar ones, and walks that graph from neighbor to neighbor, comparing only a small part of the collection.
+In USearch v3 the index takes the strings as they are:
+
+```python
+index = SequenceIndex.init_ram(SequenceMetric.UTF8_CONTAINMENT)
+index.insert(np.arange(len(texts)), texts, expansion_factor=1024)
+matches = index.search(["its getting alot more marketing heavy latly"], 3, expansion_factor=1024)
+```
+
+The `expansion_factor` is how many candidates a walk keeps in sight.
+Raising it makes a walk slower, but damaged quotes need it, as they aren't truly close to anything.
+
+StringZilla then finds all windows of the query in each result in one pass, and Rich colors them.
+PyArrow holds the comments in one buffer that USearch reads without creating Python strings.
+
+There is also a second way to compare, `--pieces tokens`, using a vocabulary trained on a lot of English.
+It splits texts into the word pieces of BERT, an early language model, and marks them in a short row of bits per comment.
+The Jaccard distance then divides the bits two texts don't share by all the bits either has.
+
+## Results
+
+The score damages known comments in four ways, and counts how often the original ranks first.
+"Walk" follows the graph, and "Scan" compares the query with every comment.
+
+Windows were searched on the CPU and on the GPU through Metal, and tokens on the CPU alone:
+
+| Damage                       | Windows, Walk | On Metal | Windows, Scan | Tokens, Walk | Tokens, Scan |
+| :--------------------------- | ------------: | -------: | ------------: | -----------: | -----------: |
+| 30% of the words replaced    |         99.1% |    98.9% |         99.8% |        87.3% |        99.7% |
+| 60% of the words replaced    |         59.0% |    59.1% |         64.8% |        59.5% |        72.9% |
+| Half of the words misspelled |        100.0% |    99.9% |        100.0% |       100.0% |       100.0% |
+| Only 6 words quoted          |         96.2% |    95.9% |        100.0% |        26.3% |        26.6% |
+
+> 1,000 quotes per row among 87,523 comments, with 1,024 candidates per walk and 2,048 token bits per comment.
+
+- __Short quotes need windows.__
+  Jaccard distance punishes a comment for every word you left out, so tokens miss most short quotes, even with a full scan.
+- __Heavy rewording favors tokens.__
+  Once most words are replaced, both ways fail often, and a scan over tokens fails least.
+- __Paraphrases are out of reach.__
+  Both compare spelling and not meaning, so "car" never finds "automobile".
+- __Every window counts the same.__
+  A rare name says more about a comment than "the best", but the built-in metrics can't weigh them differently.
+
+Comparing text costs more than comparing bits, and a graph doesn't always pay off at this size:
+
+| Search        | Hardware      | Time per query |
+| :------------ | :------------ | -------------: |
+| Windows, walk | 4 CPU threads |          21 ms |
+| Windows, walk | Metal         |         2.5 ms |
+| Tokens, walk  | 4 CPU threads |         1.2 ms |
+| Tokens, scan  | 4 CPU threads |         0.2 ms |
+
+> Rough timings from batches of queries on a busy Apple M5 Pro.
+
+A full scan over the token bits is both faster and more accurate than walking their graph.
+Metal makes comparing windows much faster, and finds the original about as often as the CPU.
+
+## Running It
+
+You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), and a C++23 compiler, as USearch and StringZilla build from source on the first run.
+Building takes a minute or two.
+
+The comments come from the [Hacker News posts by Fast Flash](https://huggingface.co/datasets/fast-flash/fast-flash-hackernews-posts), under the Apache 2.0 license.
+The whole file takes 15 GB, and its first 80 MB are enough, as the script reads only the first 100,000 rows:
+
+```sh
+curl -L -r 0-79999999 -o posts.csv https://huggingface.co/datasets/fast-flash/fast-flash-hackernews-posts/resolve/main/posts.csv
+```
+
+Then ask away, or reproduce the table, one half per value of `--pieces`:
+
+```sh
+uv run quotes.py
+uv run quotes.py --task score --pieces windows
+uv run quotes.py --task score --pieces tokens
+```
+
+An Apple GPU runs the same searches, once USearch is built with its Metal kernels:
+
+```sh
+uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all quotes.py --device gpu
+```
+
+This folder belongs to the [Abusing Vector Search](https://ashvardanian.com/posts/abusing-vector-search/) article, built on [USearch](https://www.unum.cloud/engines/usearch).
