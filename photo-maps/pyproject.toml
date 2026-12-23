@@ -1,15 +1,31 @@
 [project]
 name = "photo-maps"
-version = "2.0.0"
-description = "Nearest towns by Haversine distance"
+version = "3.0.0"
+description = "Abusing Vector Search for naming every tourist attraction you can see"
+authors = [{ name = "Ash Vardanian" }]
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
-  "geocoder>=1,<2",
+  "numkong>=8.0.0rc1,<9",
   "numpy>=2,<3",
-  "pandas>=3,<4",
-  "usearch>=2,<3",
+  "pyproj>=3,<4",
+  "rasterio>=1,<2",
+  "usearch>=3.0.0rc1,<4",
 ]
+
+[project.urls]
+Article = "https://ashvardanian.com/posts/abusing-vector-search/"
+USearch = "https://www.unum.cloud/engines/usearch"
+Repository = "https://github.com/ashvardanian/AbusingVectorSearch"
+
+[tool.uv.sources]
+numkong = { git = "https://github.com/ashvardanian/NumKong", rev = "bf8e5a69e8fdb1ea20bea1ac924833be1bbe253e" }
+usearch = { git = "https://github.com/unum-cloud/USearch", rev = "1f1b957281b13b7859bf2ea44f55a82ef25f9586" }
+
+[tool.uv.extra-build-variables]
+numkong = { NUMKONG_FAMILIES = "geospatial", NUMKONG_DTYPES = "f64" }
+usearch = { USEARCH_DENSE_DTYPES = "", USEARCH_GEOSPATIAL_RELATIONS = "near;visible;seen" }
 
 [tool.pyright]
 typeCheckingMode = "standard"
@@ -18,7 +34,6 @@ typeCheckingMode = "standard"
 line-length = 120
 
 [tool.ruff.lint]
-ignore = ["D103"] # `main` is described by its file's docstring
 select = ["ANN", "B", "D", "E", "F", "I", "RUF", "SIM", "UP", "W"]
 
 [tool.ruff.lint.isort]
