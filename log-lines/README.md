@@ -1,0 +1,122 @@
+# The Odd Log Line
+
+Pipe in a server log, and see which lines say the same thing, and which one is unlike anything before it.
+It is abusing vector search for finding the one log line that matters, with no rules per system and no model to train.
+
+Here are six made-up lines, where only the failing disk deserves your attention:
+
+```text
+08:14:02 web1 GET /cart/8841 took 12 ms
+08:14:09 web1 accepted password for user alice from 192.0.2.17 port 50122 over ssh2
+08:14:11 web1 GET /cart/1207 took 9 ms
+08:15:02 web1 accepted password for user bob from 198.51.100.3 port 41200 over ssh2
+08:15:31 web1 disk sda1 remounted read-only after 3 write errors
+08:15:32 web1 GET /cart/5530 took 2114 ms
+```
+
+With `--skip-fields 2` hiding the time and the host, the last line of the output names it, and both logins share a group despite the different users:
+
+```text
+line 1 is new, 100% unlike the closest one before: GET /cart/8841 took 12 ms
+line 2 is new, 92% unlike the closest one before: accepted password for user alice from 192.0.2.17 port 50122 over ssh2
+line 5 is new, 90% unlike the closest one before: disk sda1 remounted read-only after 3 write errors
+
+Most frequent of 3 groups:
+       3x GET /cart/8841 took 12 ms
+       2x accepted password for user alice from 192.0.2.17 port 50122 over ssh2
+       1x disk sda1 remounted read-only after 3 write errors
+
+Never repeated, strangest first:
+     90% line 5: disk sda1 remounted read-only after 3 write errors
+```
+
+## How It Works
+
+- __The vector__ of a line is 1,024 bits.
+  Every word sets one of them, picked by its hash, and all words with digits count as the same word, which hides numbers, addresses and most identifiers.
+- __The distance__ is Jaccard: of all the words in two lines, the share that only one of them has.
+- __The index__ is a [USearch](https://github.com/unum-cloud/USearch) graph, which finds the closest earlier line without comparing to all of them.
+
+Each line searches the index before it is inserted, so the log is read once, in order, and `tail -f` works too:
+
+```python
+encoded = self.memory.encode(line)
+group, distance = self.memory.closest(encoded)
+is_new = distance > self.threshold
+if is_new:
+    group = self.groups
+    self.groups += 1
+if distance > 0:
+    self.memory.insert(encoded, group)
+```
+
+The number of the group is the key, and many lines may share a key, so the closest match answers with a group right away.
+Exact repeats aren't stored, so the index grows with the variety of a log rather than its length.
+
+Three more methods show what each choice is worth:
+
+- `bits-scan` compares the same bits to every stored line, so it never misses the closest one.
+  [NumKong](https://github.com/ashvardanian/NumKong) counts the shared bits.
+- `minhash-scan` takes all runs of 5 and 8 bytes instead of words.
+  [StringZilla](https://github.com/ashvardanian/StringZilla) shrinks them to 512 MinHashes, bytes that agree about as often as the two sets of runs overlap, and NumKong counts the ones that differ.
+- `windows-graph` gives USearch the text itself, and ranks earlier lines by the share of the new line's runs that they lack.
+
+## Results
+
+[LogHub](https://github.com/logpai/loghub) has samples from 16 systems, with every line labeled by the template that printed it.
+I picked the words and the thresholds on half of the systems, and the table below comes from the other half, on an Apple M5 Pro.
+
+- __Accuracy__ is the share of lines whose group holds all lines of one template and nothing else, averaged over systems.
+- __Rare caught__ counts the templates printed only a few times whose first line was reported as new.
+- __False alarms__ are lines reported as new after their template was already seen, per 1,000 lines.
+
+| Lines are grouped if they are … | Accuracy |  Rare caught | False alarms | Lines per second |
+| :------------------------------ | -------: | -----------: | -----------: | ---------------: |
+| Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        1,196,925 |
+| Equal with words masked         |    66.0% |   297 of 298 |         38.6 |          356,772 |
+| Close by `bits-graph`           |    72.5% |   286 of 298 |      __3.6__ |           65,368 |
+| Close by `bits-scan`            |    72.5% |   286 of 298 |      __3.6__ |          170,941 |
+| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |          139,801 |
+| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |           25,554 |
+| Grouped by Drain ¹              |    84.0% |            … |            … |                … |
+
+> ¹ [Published by its authors](https://github.com/logpai/logparser/blob/main/logparser/Drain/README.md), not rerun here, with expressions and thresholds tuned for each system.
+
+- __Search silences false alarms.__
+  It raises 11 times fewer than masking the same words, but misses a few rare templates that were a word or two away from a common one.
+- __A dedicated parser groups better.__
+  Drain wins on average, and on some systems even the masks beat the index.
+  On the systems I tuned for, the index leads, but that is where its threshold was picked.
+- __Byte runs add nothing.__
+  Both methods over them do best when they accept little more than equal lines.
+- __Short lines split.__
+  One changed word is a large share of a short line, so only longer ones forgive it.
+- __A graph is more than most logs need.__
+  Logs repeat themselves so much that few distinct lines are left to compare, and the exact scan is faster.
+  The graph only pays off once a log has tens of thousands of distinct lines, and then it may miss the closest one.
+
+The loop calls the libraries once per line, as each line must be remembered before the next, so it can't use their batches or threads.
+
+## Running It
+
+You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as the libraries build from source in a few minutes.
+Pipe in any text log, skipping the columns that differ in every line:
+
+```sh
+cd log-lines
+uv run logs.py --skip-fields 3 < /var/log/auth.log
+```
+
+To repeat the scores, download 6 MB of labeled samples, which are free for research or academic work only:
+
+```sh
+mkdir -p ~/Data/loghub-2k
+for system in Android Apache BGL HDFS HPC Hadoop HealthApp Linux Mac OpenSSH OpenStack Proxifier Spark \
+    Thunderbird Windows Zookeeper; do
+    curl -fL --output-dir ~/Data/loghub-2k -O \
+        "https://raw.githubusercontent.com/logpai/loghub/master/$system/${system}_2k.log_structured.csv"
+done
+uv run logs.py --labels ~/Data/loghub-2k
+```
+
+Read [the article](https://ashvardanian.com/posts/abusing-vector-search/) for more abuses, and [the USearch page](https://www.unum.cloud/engines/usearch) for the engine.
