@@ -1,0 +1,39 @@
+[project]
+name = "chess-positions"
+version = "3.0.0"
+description = "Abusing Vector Search for falling for the same chess trap twice"
+authors = [{ name = "Ash Vardanian" }]
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy>=2,<3",
+  "pandas>=3,<4",
+  "usearch>=3.0.0rc1,<4",
+]
+
+[project.urls]
+Article = "https://ashvardanian.com/posts/abusing-vector-search/"
+USearch = "https://www.unum.cloud/engines/usearch"
+Repository = "https://github.com/ashvardanian/AbusingVectorSearch"
+
+[tool.uv.sources]
+usearch = { git = "https://github.com/unum-cloud/USearch", rev = "1f1b957281b13b7859bf2ea44f55a82ef25f9586" }
+
+[tool.uv.extra-build-variables]
+usearch = { USEARCH_DENSE_DTYPES = "u1x8" }
+
+[tool.pyright]
+typeCheckingMode = "standard"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["ANN", "B", "D", "E", "F", "I", "RUF", "SIM", "UP", "W"]
+
+[tool.ruff.lint.isort]
+lines-after-imports = 2
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
