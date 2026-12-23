@@ -5,9 +5,9 @@ description = "Nearest towns by Haversine distance"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
-  "geocoder",
-  "numpy",
-  "pandas",
+  "geocoder>=1,<2",
+  "numpy>=2,<3",
+  "pandas>=3,<4",
   "usearch>=2,<3",
 ]
 
