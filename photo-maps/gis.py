@@ -1,40 +1,29 @@
-#!/usr/bin/env -S uv run --quiet --script
-"""
-Nearest Towns
+"""Find the 10 towns closest to your IP address by Haversine distance.
 
-Finds the 10 towns closest to your IP address by Haversine distance.
 Expects `cities.csv` with `latitude` and `longitude` columns.
 
 File: photo-maps/gis.py
 Author: Ash Vardanian
 Date: May 8, 2023
 """
-# /// script
-# requires-python = ">=3.10"
-# dependencies = [
-#     "geocoder",
-#     "numpy",
-#     "pandas",
-#     "usearch>=2,<3",
-# ]
-# ///
-from usearch import Index
 
-import pandas as pd
-import numpy as np
 import geocoder
+import numpy as np
+import pandas as pd
+from usearch.index import Index
 
-my_coordinates = np.array(geocoder.ip('me').latlng, dtype=np.float32)
 
-df = pd.read_csv('cities.csv')
-coordinates = np.zeros((df.shape[0], 2), dtype=np.float32)
-coordinates[:, 0] = df['latitude'].to_numpy(dtype=np.float32)
-coordinates[:, 1] = df['longitude'].to_numpy(dtype=np.float32)
-labels = np.array(range(df.shape[0]), dtype=np.longlong)
+def main() -> None:
+    towns = pd.read_csv("cities.csv")
+    coordinates = np.ascontiguousarray(towns[["latitude", "longitude"]], dtype=np.float32)
 
-index = Index(metric='haversine')
-index.add(labels, coordinates)
+    index = Index(ndim=2, metric="haversine", dtype="f32")
+    index.add(np.arange(len(towns)), coordinates)
 
-# Reshaping it for batch search:
-matches, _, _ = index.search(my_coordinates, 10)
-print(df.iloc[matches])
+    my_coordinates = np.array(geocoder.ip("me").latlng, dtype=np.float32)
+    matches = index.search(my_coordinates, 10)
+    print(towns.iloc[matches.keys])
+
+
+if __name__ == "__main__":
+    main()
