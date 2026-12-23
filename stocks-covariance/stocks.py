@@ -1,3 +1,22 @@
+#!/usr/bin/env -S uv run --quiet --script
+"""
+Covarying Stocks
+
+Finds the 10 tickers whose last 30 closing prices covary most with a given one.
+Expects a `stocks` directory with one CSV of prices per ticker.
+
+File: stocks-covariance/stocks.py
+Author: Ash Vardanian
+Date: May 8, 2023
+"""
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "numpy",
+#     "pandas",
+#     "usearch>=2,<3",
+# ]
+# ///
 import os
 from statistics import covariance
 import time

@@ -1,8 +1,0 @@
-usearch
-uform
-
-pandas
-numpy
-geocoder
-transformers
-tqdm

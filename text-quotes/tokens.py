@@ -1,3 +1,24 @@
+#!/usr/bin/env -S uv run --quiet --script
+"""
+Overlapping Tokens
+
+Finds Hacker News posts that share the most BERT tokens or words with a query.
+Expects `posts.csv` with `id`, `by` and `text` columns.
+
+File: text-quotes/tokens.py
+Author: Ash Vardanian
+Date: May 8, 2023
+"""
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "numpy",
+#     "pandas",
+#     "tqdm",
+#     "transformers",
+#     "usearch>=2,<3",
+# ]
+# ///
 from transformers import BertTokenizer
 from usearch import SetsIndex, HashIndex
 from tqdm import tqdm

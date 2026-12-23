@@ -1,3 +1,23 @@
+#!/usr/bin/env -S uv run --quiet --script
+"""
+Nearest Towns
+
+Finds the 10 towns closest to your IP address by Haversine distance.
+Expects `cities.csv` with `latitude` and `longitude` columns.
+
+File: photo-maps/gis.py
+Author: Ash Vardanian
+Date: May 8, 2023
+"""
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "geocoder",
+#     "numpy",
+#     "pandas",
+#     "usearch>=2,<3",
+# ]
+# ///
 from usearch import Index
 
 import pandas as pd
