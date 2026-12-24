@@ -29,7 +29,7 @@
 #include <errno.h>     // `EAGAIN`, `EINVAL`, `ENOMEM`
 #include <limits.h>    // `PATH_MAX`
 #include <math.h>      // `lround`
-#include <stdatomic.h> // `atomic_bool`, `atomic_exchange`
+#include <stdatomic.h> // `_Atomic`, `atomic_compare_exchange_strong`
 #include <stdckdint.h> // `ckd_add`, `ckd_mul`
 #include <stddef.h>    // `size_t`, `ptrdiff_t`
 #include <stdint.h>    // `int32_t`, `int64_t`, `INT64_MIN`
@@ -49,7 +49,7 @@
 #include <libavformat/avformat.h>   // `avformat_open_input`, `av_read_frame`
 #include <libavutil/avutil.h>       // `AV_NOPTS_VALUE`, `AV_TIME_BASE_Q`
 #include <libavutil/display.h>      // `av_display_rotation_get`
-#include <libavutil/error.h>        // `AVERROR`, `av_err2str`
+#include <libavutil/error.h>        // `AVERROR`, `av_err2str`, `AV_ERROR_MAX_STRING_SIZE`
 #include <libavutil/frame.h>        // `AVFrame`, `av_frame_alloc`
 #include <libavutil/log.h>          // `av_log_set_level`
 #include <libavutil/mathematics.h>  // `av_rescale_q`
@@ -81,6 +81,9 @@ constexpr size_t max_devices_k = 16;
 /** Room for any path that the system accepts, as it refuses a longer one that was cut. */
 constexpr size_t max_path_bytes_k = 2 * PATH_MAX;
 
+/** Stands for the source of a clip that is unknown, or too uncertain to trust. */
+constexpr uint32_t no_video_k = UINT32_MAX;
+
 /** Ratio between the scores of the best video and the runner-up, to trust the best. */
 constexpr double min_score_lead_k = 1.2;
 
@@ -108,8 +111,10 @@ constexpr size_t clip_damages_count_k = sizeof(clip_damage_names_k) / sizeof(cli
 /** Each is -1, 0 or +1. */
 typedef nk_i8_t picture_signs_t[signs_per_picture_k];
 
-typedef nk_u8_t eight_pixels_t __attribute__((vector_size(8)));
-static_assert(sizeof(eight_pixels_t) == picture_side_k, "A vector holds one row of a picture");
+typedef enum matching_method_t { matching_method_maxsim_k, matching_method_votes_k } matching_method_t;
+
+/** Without a failure, @c nullptr. */
+typedef char const* failure_message_t;
 
 typedef struct tracing_options_t {
     char const* videos_path;
@@ -118,7 +123,7 @@ typedef struct tracing_options_t {
     char const* device_names;
     size_t max_clip_frames;
     size_t threads_count;
-    bool by_votes;
+    matching_method_t method;
     usearch_traversal_t traversal;
 } tracing_options_t;
 
@@ -161,9 +166,12 @@ typedef struct indexed_video_t {
 } indexed_video_t;
 
 typedef struct clip_match_t {
-    uint32_t source_video;
-    bool is_trusted;
-    bool agrees_with_exact;
+    uint32_t expected_video;
+    uint32_t closest_video;
+    uint32_t closest_video_exactly;
+
+    /** The closest one, or @c no_video_k if the lead is too small to trust. */
+    uint32_t traced_video;
 } clip_match_t;
 
 /** Everything that outlives a function, freed by @c close_tracing_session. */
@@ -179,7 +187,8 @@ typedef struct tracing_session_t {
     fu_pool_t thread_pool;
     thread_state_t* thread_states;
     size_t threads_count;
-    atomic_bool has_failed;
+    _Atomic(failure_message_t) first_failure;
+    char first_failure_text[max_path_bytes_k + AV_ERROR_MAX_STRING_SIZE];
 
     /** Without GPUs, @c nullptr to search on the calling thread. */
     usearch_executor_t search_executor;
@@ -190,12 +199,9 @@ typedef struct tracing_session_t {
     nk_capability_t cpu_capabilities;
 } tracing_session_t;
 
-/** Without a failure, @c nullptr. */
-typedef char const* failure_message_t;
-
 static failure_message_t const out_of_memory_message_k = "Out of memory";
+static failure_message_t const nothing_found_message_k = "USearch found no video for a clip";
 static failure_message_t const no_threads_message_k = "Can't use the threads";
-static failure_message_t const untraced_files_message_k = "Can't trace all files";
 
 /** Clips of videos outside the index should match nothing. */
 static bool is_held_out_video(size_t video) { return video % 4 == 3; }
@@ -206,8 +212,11 @@ static size_t source_video_of_clip(size_t clip) {
     return scored + (scored / 4 + 1) * 4;
 }
 
-static void report_first_failure(tracing_session_t* session, char const* path, char const* reason) {
-    if (!atomic_exchange(&session->has_failed, true)) fprintf(stderr, "%s: %s\n", path, reason);
+/** Keeps the first failure on any thread for @c main to print. */
+static void record_failure(tracing_session_t* session, char const* path, char const* reason) {
+    failure_message_t healthy = nullptr;
+    if (atomic_compare_exchange_strong(&session->first_failure, &healthy, session->first_failure_text))
+        snprintf(session->first_failure_text, sizeof(session->first_failure_text), "%s: %s", path, reason);
 }
 
 /** Adds room for more pictures, and returns the first of them. */
@@ -285,12 +294,10 @@ static char const* rotation_filters_for(AVCodecParameters const* parameters) {
     return status < 0 ? status : avfilter_graph_config(decoder->filter_graph, nullptr);
 }
 
-/** Hands the next packet of the video to the codec, or tells it that there are no more. */
 [[nodiscard]] static int send_packet_to_codec(video_decoder_t* decoder) {
     int status = av_read_frame(decoder->container, decoder->packet);
     if (status == AVERROR_EOF) return avcodec_send_packet(decoder->codec, nullptr);
-    if (status < 0) return status;
-    if (decoder->packet->stream_index == decoder->video_stream->index)
+    if (status >= 0 && decoder->packet->stream_index == decoder->video_stream->index)
         status = avcodec_send_packet(decoder->codec, decoder->packet);
     av_packet_unref(decoder->packet);
     return status;
@@ -317,14 +324,10 @@ static char const* rotation_filters_for(AVCodecParameters const* parameters) {
     return av_buffersrc_add_frame(avfilter_graph_get_filter(decoder->filter_graph, "buffer@source"), frame);
 }
 
-/** Tells for the first @p count pixels if the next one is brighter, +1, or darker, -1. */
+/** Tells for every pixel if the next one is brighter, +1, or darker, -1. */
 static void pixels_to_signs(nk_u8_t const* here, nk_u8_t const* next, nk_i8_t* signs, size_t count) {
-    eight_pixels_t left, right;
-    memcpy(&left, here, sizeof(left));
-    memcpy(&right, next, sizeof(right));
-    // True is -1 in every lane
-    auto const steps = (right < left) - (right > left);
-    memcpy(signs, &steps, count);
+    for (size_t pixel = 0; pixel != count; ++pixel)
+        signs[pixel] = (nk_i8_t)((next[pixel] > here[pixel]) - (next[pixel] < here[pixel]));
 }
 
 /** Takes one tall picture from the filters, and keeps the signs of every small one in it. */
@@ -351,7 +354,6 @@ static void pixels_to_signs(nk_u8_t const* here, nk_u8_t const* next, nk_i8_t* s
     return 0;
 }
 
-/** Replaces the pictures with the signs of all sampled frames of one file. */
 [[nodiscard]] static int read_pictures_of_file(video_decoder_t* decoder, char const* path, char const* filters,
                                                picture_buffer_t* pictures) {
     pictures->count = 0;
@@ -368,7 +370,6 @@ static void compose_video_path(tracing_session_t const* session, size_t video, c
     snprintf(path, max_path_bytes_k, "%s/%s.webm", session->options.videos_path, session->video_files[video]->d_name);
 }
 
-/** Finds the USearch numbers of GPUs named like <tt>cuda:0,cuda:1</tt>. */
 [[nodiscard]] static failure_message_t find_gpu_devices(char const* names, int32_t* devices, size_t* count) {
     static char const* const vendors[] = {
         [usearch_gpu_vendor_unknown_k] = "",
@@ -392,16 +393,14 @@ static void compose_video_path(tracing_session_t const* session, size_t video, c
         if (*count == max_devices_k || sscanf(name, "%7[a-z]:%u", vendor, &ordinal) != 2)
             return "Devices are named like cpu, or cuda:0,cuda:1";
         size_t device = 0;
-        while (device != available &&
-               (listed[device].vendor_ordinal != ordinal || strcmp(vendors[listed[device].vendor], vendor) != 0))
-            ++device;
+        for (; device != available; ++device)
+            if (listed[device].vendor_ordinal == ordinal && !strcmp(vendors[listed[device].vendor], vendor)) break;
         if (device == available) return "USearch wasn't built for such a device, or can't find it";
         devices[(*count)++] = (int32_t)device;
     }
     return nullptr;
 }
 
-/** Allocates an empty index with room for all videos, and the streams of GPUs that drive it. */
 [[nodiscard]] static failure_message_t open_picture_index(tracing_session_t* session, size_t capacity) {
     usearch_outcome_t outcome = {};
     int32_t devices[max_devices_k];
@@ -446,16 +445,15 @@ static bool wait_if_index_is_busy(usearch_outcome_t const* outcome) {
 /** Reads, packs and indexes one video, so that the next one can reuse its buffer. */
 static void index_video(fu_lambda_context_t context, size_t task, size_t thread, size_t) {
     tracing_session_t* const session = context;
-    if (is_held_out_video(task) || session->has_failed) return;
+    if (is_held_out_video(task) || session->first_failure) return;
     thread_state_t* const state = session->thread_states + thread;
     picture_buffer_t* const pictures = &state->pictures;
     indexed_video_t* const video = session->indexed_videos + task;
     char path[max_path_bytes_k];
     compose_video_path(session, task, path);
     int const status = read_pictures_of_file(&state->decoder, path, cropped_frame_filters_k, pictures);
-    if (status < 0) return report_first_failure(session, path, av_err2str(status));
-    if (pictures->count > video->pictures_count)
-        return report_first_failure(session, path, "Longer than its header says");
+    if (status < 0) return record_failure(session, path, av_err2str(status));
+    if (pictures->count > video->pictures_count) return record_failure(session, path, "Longer than its header says");
     video->pictures_count = pictures->count;
 
     if (session->packed_videos) {
@@ -463,7 +461,7 @@ static void index_video(fu_lambda_context_t context, size_t task, size_t thread,
                                                         sizeof(picture_signs_t),
                                                         session->packed_videos + video->packed_offset, 0,
                                                         video->pictures_count, session->cpu_capabilities, nullptr);
-        if (packed != nk_success_k) return report_first_failure(session, path, nk_status_name(packed));
+        if (packed != nk_success_k) return record_failure(session, path, nk_status_name(packed));
     }
 
     uint32_t const number = (uint32_t)task;
@@ -479,7 +477,7 @@ static void index_video(fu_lambda_context_t context, size_t task, size_t thread,
                                                         .keys = {&key, 0},
                                                         .vectors = rows_view_of_pictures(pictures)});
     while (wait_if_index_is_busy(&outcome));
-    if (outcome.message) report_first_failure(session, path, outcome.message);
+    if (outcome.message) record_failure(session, path, outcome.message);
 }
 
 /** Repairs the graph on GPUs, which leave the many equal pictures of still scenes out of it. */
@@ -512,10 +510,10 @@ static void index_video(fu_lambda_context_t context, size_t task, size_t thread,
     while (wait_if_index_is_busy(&outcome));
     if (outcome.message) return outcome.message;
     size_t const best = matches.offsets[0], found = matches.offsets[1] - best;
-    if (!found) return "USearch found no video for a clip";
+    if (!found) return nothing_found_message_k;
     double const second = found > 1 ? matches.scores[best + 1] : 0;
-    memcpy(&match->source_video, &matches.keys[best], sizeof(match->source_video));
-    match->is_trusted = matches.scores[best] > min_score_lead_k * second;
+    memcpy(&match->closest_video, &matches.keys[best], sizeof(match->closest_video));
+    match->traced_video = matches.scores[best] > min_score_lead_k * second ? match->closest_video : no_video_k;
     return nullptr;
 }
 
@@ -543,15 +541,18 @@ static void index_video(fu_lambda_context_t context, size_t task, size_t thread,
         usearch_key_t const* const key = &matches.keys[frame * matches.columns];
         uint32_t video = 0;
         memcpy(&video, key, sizeof(video));
-        if (first && video == match->source_video) continue;
+        if (first && video == match->closest_video) continue;
         // A clip has few frames, so counting them again needs no table of all videos
         size_t votes = 0;
         for (size_t other = 0; other != state->pictures.count; ++other)
             votes += matches.counts[other] && memcmp(key, &matches.keys[other * matches.columns], sizeof(*key)) == 0;
-        if (votes > first) second = first, first = votes, match->source_video = video;
+        // Equal votes go to the lower number, and not to the earlier frame
+        if (votes > first || (votes == first && video < match->closest_video))
+            second = first, first = votes, match->closest_video = video;
         else if (votes > second) second = votes;
     }
-    match->is_trusted = (double)first > min_score_lead_k * (double)second;
+    if (!first) return nothing_found_message_k;
+    match->traced_video = (double)first > min_score_lead_k * (double)second ? match->closest_video : no_video_k;
     return nullptr;
 }
 
@@ -575,68 +576,49 @@ static void index_video(fu_lambda_context_t context, size_t task, size_t thread,
     return status;
 }
 
-/** Compares one clip to all indexed pictures, and tells if the search found the same video. */
 [[nodiscard]] static failure_message_t check_match_exactly(tracing_session_t const* session,
                                                            thread_state_t const* state, clip_match_t* match) {
     int64_t best = INT64_MIN;
-    size_t closest = 0;
     for (size_t video = 0; video != session->videos_count; ++video) {
         if (is_held_out_video(video)) continue;
         int64_t score = 0;
         nk_status_t const status = score_video_exactly(session, state, session->indexed_videos + video, &score);
         if (status != nk_success_k) return nk_status_name(status);
-        if (score > best) best = score, closest = video;
+        if (score > best) best = score, match->closest_video_exactly = (uint32_t)video;
     }
-    match->agrees_with_exact = closest == match->source_video;
     return nullptr;
 }
 
 /** Reads one clip, keeps an even selection of its frames, and finds its source. */
 static void trace_clip(fu_lambda_context_t context, size_t task, size_t thread, size_t) {
     tracing_session_t* const session = context;
-    if (session->has_failed) return;
+    if (session->first_failure) return;
     tracing_options_t const* const options = &session->options;
     thread_state_t* const state = session->thread_states + thread;
     picture_buffer_t* const pictures = &state->pictures;
     char path[max_path_bytes_k];
     size_t const per_damage = session->clips_count / clip_damages_count_k;
+    size_t const source = options->clip_path ? 0 : source_video_of_clip(task % per_damage);
+    clip_match_t* const match = session->clip_matches + task;
+    match->expected_video = is_held_out_video(source) ? no_video_k : (uint32_t)source;
     if (options->clip_path) snprintf(path, max_path_bytes_k, "%s", options->clip_path);
     else
         snprintf(path, max_path_bytes_k, "%s/%s/%s-%zu.mp4", options->clips_path,
-                 clip_damage_names_k[task / per_damage],
-                 session->video_files[source_video_of_clip(task % per_damage)]->d_name, task % clips_per_video_k);
+                 clip_damage_names_k[task / per_damage], session->video_files[source]->d_name,
+                 task % clips_per_video_k);
     int const status = read_pictures_of_file(&state->decoder, path, whole_frame_filters_k, pictures);
-    if (status < 0) return report_first_failure(session, path, av_err2str(status));
+    if (status < 0) return record_failure(session, path, av_err2str(status));
 
     size_t const count = pictures->count, most = options->max_clip_frames;
-    if (count > most) {
-        for (size_t frame = 1; frame < most; ++frame)
-            memmove(pictures->rows[frame], pictures->rows[frame * (count - 1) / (most - 1)], sizeof(picture_signs_t));
-        pictures->count = most;
-    }
+    for (size_t frame = 1; count > most && frame < most; ++frame)
+        memmove(pictures->rows[frame], pictures->rows[frame * (count - 1) / (most - 1)], sizeof(picture_signs_t));
+    if (count > most) pictures->count = most;
 
-    clip_match_t* const match = session->clip_matches + task;
-    failure_message_t failure = (options->by_votes ? match_clip_by_votes : match_clip_by_maxsim)(session, state, match);
+    failure_message_t failure = options->method == matching_method_votes_k
+                                    ? match_clip_by_votes(session, state, match)
+                                    : match_clip_by_maxsim(session, state, match);
     if (!failure && session->packed_videos) failure = check_match_exactly(session, state, match);
-    if (failure) report_first_failure(session, path, failure);
-}
-
-/** Prints how often one kind of damage hides the source of a clip, or makes up a wrong one. */
-static void print_damage_scores(tracing_session_t const* session, size_t damage) {
-    size_t const count = session->clips_count / clip_damages_count_k;
-    size_t unknown = 0, first = 0, trusted = 0, alarms = 0;
-    for (size_t clip = 0; clip != count; ++clip) {
-        clip_match_t const match = session->clip_matches[damage * count + clip];
-        size_t const source_video = source_video_of_clip(clip);
-        bool const is_unknown = is_held_out_video(source_video), is_first = match.source_video == source_video;
-        unknown += is_unknown;
-        alarms += is_unknown && match.is_trusted;
-        first += is_first;
-        trusted += is_first && match.is_trusted;
-    }
-    double const known = (double)(count - unknown);
-    printf("%-16s%13.1f%%%13.1f%%%13.1f%%\n", clip_damage_names_k[damage], 100.0 * (double)first / known,
-           100.0 * (double)trusted / known, 100.0 * (double)alarms / (double)unknown);
+    if (failure) record_failure(session, path, failure);
 }
 
 static int is_video_file(struct dirent const* entry) {
@@ -653,8 +635,8 @@ static int is_video_file(struct dirent const* entry) {
         char* const name = session->video_files[video]->d_name;
         name[strlen(name) - 5] = '\0';
     }
-    size_t const scored = count / 8 * 4 + (count % 8 > 4 ? count % 8 - 4 : 0);
-    session->clips_count = session->options.clip_path ? 1 : scored * clips_per_video_k * clip_damages_count_k;
+    while (source_video_of_clip(session->clips_count) < count) ++session->clips_count;
+    session->clips_count = session->options.clip_path ? 1 : session->clips_count * clip_damages_count_k;
     if (!session->clips_count) return "Too few videos to score";
     session->indexed_videos = calloc(count, sizeof(indexed_video_t));
     session->clip_matches = calloc(session->clips_count, sizeof(clip_match_t));
@@ -664,7 +646,7 @@ static int is_video_file(struct dirent const* entry) {
 static void configure_thread(fu_lambda_context_t context, size_t, size_t) {
     tracing_session_t* const session = context;
     nk_status_t const status = nk_configure_thread_cpu(session->cpu_capabilities);
-    if (status != nk_success_k) report_first_failure(session, "Thread", nk_status_name(status));
+    if (status != nk_success_k) record_failure(session, "Thread", nk_status_name(status));
 }
 
 [[nodiscard]] static failure_message_t open_thread_pool(tracing_session_t* session) {
@@ -697,10 +679,7 @@ static size_t round_up_to_alignment(size_t bytes) {
         compose_video_path(session, task, path);
         [[gnu::cleanup(avformat_close_input)]] AVFormatContext* container = nullptr;
         int const status = avformat_open_input(&container, path, nullptr, nullptr);
-        if (status < 0) {
-            report_first_failure(session, path, av_err2str(status));
-            return untraced_files_message_k;
-        }
+        if (status < 0) return record_failure(session, path, av_err2str(status)), session->first_failure;
         // Most memory stays untouched, so a video of unknown length can get an hour
         int64_t const seconds = container->duration > 0 ? container->duration / AV_TIME_BASE + 1 : 3600;
         indexed_video_t* const video = session->indexed_videos + task;
@@ -768,30 +747,39 @@ static void close_tracing_session(tracing_session_t* session) {
 [[nodiscard]] static failure_message_t run_on_all_threads(tracing_session_t* session, size_t count,
                                                           fu_for_task_t task) {
     if (fu_pool_for_n_dynamic(session->thread_pool, count, task, session) != fu_success_k) return no_threads_message_k;
-    return session->has_failed ? untraced_files_message_k : nullptr;
+    return session->first_failure;
 }
 
-/** Indexes whole videos, then traces one clip, or counts how many damaged ones find a source. */
-[[nodiscard]] static failure_message_t run_tracing(tracing_options_t options) {
-    [[gnu::cleanup(close_tracing_session)]] tracing_session_t session = {.options = options};
-    failure_message_t failure = list_video_files(&session) ?: open_thread_pool(&session) ?: reserve_memory(&session);
-    failure = failure ?: run_on_all_threads(&session, session.videos_count, index_video);
-    failure = failure ?: refine_picture_index(&session);
-    failure = failure ?: run_on_all_threads(&session, session.clips_count, trace_clip);
-    if (failure) return failure;
-    if (options.clip_path) {
-        printf("%s https://commons.wikimedia.org/?curid=%s\n",
-               session.clip_matches->is_trusted ? "Cut from" : "Unsure, but closest to",
-               session.video_files[session.clip_matches->source_video]->d_name);
-        return nullptr;
-    }
+static void print_results(tracing_session_t const* session) {
+    clip_match_t const* match = session->clip_matches;
+    if (session->options.clip_path)
+        return (void)printf("%s https://commons.wikimedia.org/?curid=%s\n",
+                            match->traced_video == no_video_k ? "Unsure, but closest to" : "Cut from",
+                            session->video_files[match->closest_video]->d_name);
     printf("%-16s%14s%14s%14s\n", "Damage", "Ranked first", "And trusted", "False alarms");
-    for (size_t damage = 0; damage != clip_damages_count_k; ++damage) print_damage_scores(&session, damage);
     size_t agreed = 0;
-    for (size_t clip = 0; clip != session.clips_count; ++clip) agreed += session.clip_matches[clip].agrees_with_exact;
-    printf("Agrees with an exact MaxSim on %.1f%% of %zu clips\n", 100.0 * (double)agreed / (double)session.clips_count,
-           session.clips_count);
-    return nullptr;
+    for (size_t damage = 0; damage != clip_damages_count_k; ++damage) {
+        double known = 0, unknown = 0, first = 0, traced = 0, alarms = 0;
+        for (size_t clip = 0; clip != session->clips_count / clip_damages_count_k; ++clip, ++match) {
+            bool const is_known = match->expected_video != no_video_k;
+            known += is_known, unknown += !is_known;
+            first += match->closest_video == match->expected_video;
+            traced += is_known && match->traced_video == match->expected_video;
+            alarms += !is_known && match->traced_video != no_video_k;
+            agreed += match->closest_video == match->closest_video_exactly;
+        }
+        printf("%-16s%13.1f%%%13.1f%%%13.1f%%\n", clip_damage_names_k[damage], 100 * first / known,
+               100 * traced / known, 100 * alarms / unknown);
+    }
+    printf("Agrees with an exact MaxSim on %.1f%% of %zu clips\n",
+           100.0 * (double)agreed / (double)session->clips_count, session->clips_count);
+}
+
+[[nodiscard]] static failure_message_t run_tracing(tracing_session_t* session) {
+    failure_message_t failure = list_video_files(session) ?: open_thread_pool(session) ?: reserve_memory(session);
+    failure = failure ?: run_on_all_threads(session, session->videos_count, index_video);
+    failure = failure ?: refine_picture_index(session);
+    return failure ?: run_on_all_threads(session, session->clips_count, trace_clip);
 }
 
 static char const usage_text_k[] =
@@ -805,14 +793,12 @@ static char const usage_text_k[] =
     "  --devices NAMES        cpu, or GPUs like cuda:0,cuda:1 or metal:0 (default: cpu)\n" //
     "  --threads COUNT        CPU threads, or 0 for all cores (default: 0)\n";
 
-/** Reads a whole number, or refuses anything else. */
 [[nodiscard]] static bool parse_whole_number(char const* text, size_t* count) {
     char* end = nullptr;
     *count = strtoul(text, &end, 10);
     return *text >= '0' && *text <= '9' && *end == '\0';
 }
 
-/** Reads the value of one flag, or refuses it. */
 [[nodiscard]] static bool parse_option(tracing_options_t* options, int flag, char const* value) {
     switch (flag) {
     case 'v': options->videos_path = value; return true;
@@ -821,7 +807,9 @@ static char const usage_text_k[] =
     case 'd': options->device_names = value; return true;
     case 'f': return parse_whole_number(value, &options->max_clip_frames) && options->max_clip_frames;
     case 't': return parse_whole_number(value, &options->threads_count);
-    case 'm': options->by_votes = strcmp(value, "votes") == 0; return options->by_votes || strcmp(value, "maxsim") == 0;
+    case 'm':
+        options->method = strcmp(value, "votes") == 0 ? matching_method_votes_k : matching_method_maxsim_k;
+        return options->method == matching_method_votes_k || strcmp(value, "maxsim") == 0;
     case 'r':
         return usearch_traversal_from_name((usearch_bytes_view_t) {(usearch_byte_t const*)value, strlen(value)},
                                            &options->traversal) == usearch_status_success_k;
@@ -837,17 +825,16 @@ int main(int argc, char** argv) {
         {"devices", required_argument, nullptr, 'd'}, {"threads", required_argument, nullptr, 't'},
         {"help", no_argument, nullptr, 'h'},          {},
     };
-    tracing_options_t options = {.videos_path = "videos",
-                                 .clips_path = "clips",
-                                 .device_names = "cpu",
-                                 .max_clip_frames = 100};
+    [[gnu::cleanup(close_tracing_session)]] tracing_session_t session = {
+        .options = {.videos_path = "videos", .clips_path = "clips", .device_names = "cpu", .max_clip_frames = 100}};
     for (int flag = 0; (flag = getopt_long(argc, argv, "", flags, nullptr)) != -1;) {
-        if (parse_option(&options, flag, optarg)) continue;
+        if (parse_option(&session.options, flag, optarg)) continue;
         fputs(usage_text_k, flag == 'h' ? stdout : stderr);
         return flag == 'h' ? EXIT_SUCCESS : EXIT_FAILURE;
     }
-    av_log_set_level(AV_LOG_ERROR);
-    failure_message_t const failure = run_tracing(options);
-    if (failure) fprintf(stderr, "%s\n", failure);
-    return failure ? EXIT_FAILURE : EXIT_SUCCESS;
+    av_log_set_level(AV_LOG_QUIET);
+    failure_message_t const failure = run_tracing(&session);
+    if (failure) return fprintf(stderr, "%s\n", failure), EXIT_FAILURE;
+    print_results(&session);
+    return EXIT_SUCCESS;
 }
