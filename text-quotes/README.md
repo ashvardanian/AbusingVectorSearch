@@ -118,19 +118,24 @@ The whole file takes 15 GB, and its first 80 MB are enough, as the script reads 
 curl -L -r 0-79999999 -o posts.csv https://huggingface.co/datasets/fast-flash/fast-flash-hackernews-posts/resolve/main/posts.csv
 ```
 
-Then ask away, or reproduce the table, a part per value of `--pieces`:
+Then ask away, or reproduce the table, a column per value of `--pieces` and `--traversal`:
 
 ```sh
 uv run quotes.py
-uv run quotes.py --task score --pieces windows
-uv run quotes.py --task score --pieces tokens
+uv run quotes.py --task score --pieces windows --traversal walk
+uv run quotes.py --task score --pieces windows --traversal scan
+uv run quotes.py --task score --pieces tokens --traversal walk
+uv run quotes.py --task score --pieces tokens --traversal scan
 uv run quotes.py --task score --pieces words
 ```
 
-An Apple GPU runs the same searches, once USearch is built with its Metal kernels:
+Both traversals search the same index, so a scan tells what a walk misses.
+`--threads` limits the CPU cores they use.
+
+An Apple GPU also compares windows, and walks a graph of tokens, once USearch is built with its Metal kernels:
 
 ```sh
-uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all quotes.py --device gpu
+uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all quotes.py --devices metal:0
 ```
 
 ## In a Browser

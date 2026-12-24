@@ -20,11 +20,10 @@ Pick what to do with them:
 - `uv run quotes.py --task ask` answers your queries.
 - `uv run quotes.py --task score` damages 1,000 known quotes and counts how often their source ranks first.
 
-`--device gpu` searches on an Apple GPU, for which USearch has to be built with its Metal kernels:
+`--traversal walk` follows the graph past most posts, and `scan` compares the quote to every one, to tell what a walk
+misses. To search on an Apple GPU, build USearch with its Metal kernels:
 
-    uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all quotes.py --device gpu
-
-USearch can't scan tokens on Apple GPUs yet, so `--pieces tokens --task score` needs the CPU.
+    uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all quotes.py --devices metal:0
 
 Expects `posts.csv` with `id` and `text` columns, like the start of the Apache-licensed dump at
 https://huggingface.co/datasets/fast-flash/fast-flash-hackernews-posts
@@ -35,14 +34,14 @@ Date: May 8, 2023
 """
 
 import html
-from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from argparse import SUPPRESS, ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
 from math import log1p
-from typing import Literal, NamedTuple, get_args
+from typing import Any, Literal, NamedTuple, get_args
 
 import numpy as np
 import pandas as pd
@@ -53,7 +52,19 @@ from numpy.typing import NDArray
 from rich.console import Console
 from rich.text import Text
 from tokenizers import Tokenizer
-from usearch import DenseIndex, DenseMetric, Executor, Matches, Scalar, SequenceIndex, SequenceMetric, Traversal
+from usearch import (
+    Arena,
+    DenseIndex,
+    DenseMetric,
+    Error,
+    Executor,
+    GPUVendor,
+    Matches,
+    Scalar,
+    SequenceIndex,
+    SequenceMetric,
+    Traversal,
+)
 from usearch.keys import keys_to_integers
 
 
@@ -64,15 +75,19 @@ class ClosestPosts(NamedTuple):
     distances: NDArray[np.float32]
 
 
-class PostIndex(NamedTuple):
-    """Searches for the posts closest to every quote, given how many to return and how to reach them."""
+type PostSearch = Callable[[pa.Array, int], ClosestPosts]
+"""Searches for the posts closest to every quote, given how many to return."""
 
-    search: Callable[[pa.Array, int, Traversal], ClosestPosts]
-    traversals: tuple[Traversal, ...]
+Pieces = Literal["windows", "tokens", "words"]
+"""Ways to compare texts by the pieces they share."""
 
+TraversalName = Literal["walk", "scan"]
+"""Follow the links of a graph past most posts, or compare a quote to all of them."""
 
-Device = Literal["cpu", "gpu"]
-"""Processors that can store and search the posts."""
+TRAVERSALS_BY_NAME: dict[TraversalName, Traversal] = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+
+GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
+"""Prefixes of GPUs in `--devices`."""
 
 WINDOW_CHARACTERS = 5
 """Length of the shortest substrings compared, so shorter quotes cannot match anything."""
@@ -86,24 +101,71 @@ GRAPH_EXPANSION = 1024
 QUOTES_PER_DAMAGE = 1000
 
 
+class DeviceSetup(NamedTuple):
+    """What runs the searches, how to make an index they can use, and how a quote visits its posts."""
+
+    executor: Executor
+    make_index: Callable[..., Any]
+    traversal: Traversal
+    threads: int
+
+
+def open_devices(pieces: Pieces, devices: str, traversal: TraversalName, threads: int) -> DeviceSetup:
+    """Start CPU threads, or open GPUs of one vendor by names like `cuda:0,cuda:1`."""
+    if pieces == "words" and traversal == "walk":
+        raise SystemExit("Words have no graph to walk, so drop --traversal walk")
+    if pieces == "words" and devices != "cpu":
+        raise SystemExit("Words are only scored on the CPU, so drop --devices")
+    if devices == "cpu":
+        executor = Executor.for_ram(threads=threads)
+        # Idle threads would otherwise spin while the posts load
+        executor.drain()
+        return DeviceSetup(
+            executor,
+            lambda index, *geometry: index.init_ram(*geometry),
+            TRAVERSALS_BY_NAME[traversal],
+            threads,
+        )
+    prefixes, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    vendor = GPU_VENDORS_BY_PREFIX.get(prefixes[0])
+    if vendor is None or len(set(prefixes)) > 1 or not all((number or "0").isdecimal() for number in numbers):
+        raise SystemExit("--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1")
+    if pieces == "tokens" and vendor != GPUVendor.NVIDIA and traversal == "scan":
+        raise SystemExit(f"USearch can't scan tokens on {devices} yet, so add --traversal walk")
+    ordinals = [int(number or 0) for number in numbers]
+    try:
+        executor = Executor.for_vram(devices=ordinals)
+    except Error as error:
+        raise SystemExit(f"USearch can't open {devices}: {error}") from None
+    if Arena(executor).describe().vendor != vendor:
+        raise SystemExit(f"USearch wasn't built for {devices}")
+    return DeviceSetup(
+        executor,
+        lambda index, *geometry: index.init_vram(*geometry, devices=ordinals),
+        TRAVERSALS_BY_NAME[traversal],
+        threads,
+    )
+
+
 def read_closest_posts(matches: Matches) -> ClosestPosts:
     """Turn the keys of USearch back into rows."""
     return ClosestPosts(keys_to_integers(matches.keys), np.asarray(matches.distances))
 
 
-def index_windows(texts: pa.Array, device: Device, executor: Executor) -> PostIndex:
+def index_windows(texts: pa.Array, setup: DeviceSetup) -> PostSearch:
     """Store the texts themselves, compared by the share of the query's windows they lack."""
-    make_index = {"cpu": SequenceIndex.init_ram, "gpu": SequenceIndex.init_vram}[device]
-    index = make_index(SequenceMetric.UTF8_CONTAINMENT).on(executor)
+    index = setup.make_index(SequenceIndex, SequenceMetric.UTF8_CONTAINMENT).on(setup.executor)
     index.insert(np.arange(len(texts)), texts, expansion_factor=GRAPH_EXPANSION)
 
-    def search(quotes: pa.Array, wanted: int, traversal: Traversal) -> ClosestPosts:
-        return read_closest_posts(index.search(quotes, wanted, expansion_factor=GRAPH_EXPANSION, traversal=traversal))
+    def search(quotes: pa.Array, wanted: int) -> ClosestPosts:
+        return read_closest_posts(
+            index.search(quotes, wanted, expansion_factor=GRAPH_EXPANSION, traversal=setup.traversal)
+        )
 
-    return PostIndex(search, (Traversal.WALK, Traversal.SCAN))
+    return search
 
 
-def index_tokens(texts: pa.Array, device: Device, executor: Executor) -> PostIndex:
+def index_tokens(texts: pa.Array, setup: DeviceSetup) -> PostSearch:
     """Store which BERT tokens every text has as packed bits, compared by their Jaccard distance."""
     tokenizer = Tokenizer.from_pretrained("bert-base-uncased")
     tokenizer.enable_truncation(max_length=512)
@@ -117,31 +179,27 @@ def index_tokens(texts: pa.Array, device: Device, executor: Executor) -> PostInd
             row[:] = np.packbits(bits)
         return packed
 
-    make_index = {"cpu": DenseIndex.init_ram, "gpu": DenseIndex.init_vram}[device]
-    index = make_index(BITS_PER_POST, DenseMetric.JACCARD, Scalar.U1X8).on(executor)
-    index.insert(np.arange(len(texts)), pack_tokens(texts), expansion_factor=GRAPH_EXPANSION, dtype=Scalar.U1X8)
+    index = setup.make_index(DenseIndex, BITS_PER_POST, DenseMetric.JACCARD, Scalar.U1X8).on(setup.executor)
+    bits = pack_tokens(texts)
+    index.insert(np.arange(len(texts)), bits, expansion_factor=GRAPH_EXPANSION, dtype=Scalar.U1X8)
 
-    def search(quotes: pa.Array, wanted: int, traversal: Traversal) -> ClosestPosts:
+    def search(quotes: pa.Array, wanted: int) -> ClosestPosts:
         bits = pack_tokens(quotes)
         return read_closest_posts(
-            index.search(bits, wanted, expansion_factor=GRAPH_EXPANSION, traversal=traversal, dtype=Scalar.U1X8)
+            index.search(bits, wanted, expansion_factor=GRAPH_EXPANSION, traversal=setup.traversal, dtype=Scalar.U1X8)
         )
 
-    return PostIndex(search, (Traversal.WALK, Traversal.SCAN))
+    return search
 
 
-def index_words(texts: pa.Array, device: Device, executor: Executor) -> PostIndex:
+def index_words(texts: pa.Array, setup: DeviceSetup) -> PostSearch:
     """Count how often each word is used, as BM25 weighs the words of a quote by how rare they are."""
-    if device == "gpu":
-        raise SystemExit("Words are only scored on the CPU, so drop --device gpu")
 
     def fold_case(texts: pa.Array) -> sz.Strings:
         # Arrow puts a space before every word, and StringZilla borrows the result
         spaced = pc.replace_substring_regex(texts, pattern=r"^|\s+", replacement=" ")  # pyright: ignore
         return sz.Strings(spaced).normalize("NFKC_Casefold")
 
-    # StringZilla does all the work, so the threads of USearch may sleep
-    executor.drain()
     folded = fold_case(texts)
     average_length = folded.tape_nbytes / len(folded)
     uses = Counter(word for text in folded for word in text.rsplit_iter(" ", keepseparator=True, skip_empty=True))
@@ -156,18 +214,15 @@ def index_words(texts: pa.Array, device: Device, executor: Executor) -> PostInde
         # A short post can score above the sum of the weights, but nothing beats a full match
         return ClosestPosts(closest, 1 - np.minimum(scores[closest] / weights.sum(), 1))
 
-    def search(quotes: pa.Array, wanted: int, _traversal: Traversal) -> ClosestPosts:
-        with ThreadPoolExecutor() as pool:
+    def search(quotes: pa.Array, wanted: int) -> ClosestPosts:
+        with ThreadPoolExecutor(setup.threads or None) as pool:
             rows, distances = zip(*pool.map(partial(rank_posts, wanted=wanted), fold_case(quotes)), strict=True)
         return ClosestPosts(np.stack(rows), np.stack(distances))
 
-    return PostIndex(search, (Traversal.SCAN,))
+    return search
 
 
-Pieces = Literal["windows", "tokens", "words"]
-"""Ways to compare texts by the pieces they share."""
-
-INDEXERS_BY_PIECES: dict[Pieces, Callable[..., PostIndex]] = {
+INDEXERS_BY_PIECES: dict[Pieces, Callable[..., PostSearch]] = {
     "windows": index_windows,
     "tokens": index_tokens,
     "words": index_words,
@@ -209,22 +264,17 @@ DAMAGES_BY_NAME = {
 """Ways to misremember a quote."""
 
 
-def print_recognition_rates(index: PostIndex, posts: pd.DataFrame) -> None:
-    """Count how often a walk and an exact scan rank the source of a damaged quote first."""
+def print_recognition_rates(search: PostSearch, posts: pd.DataFrame) -> None:
+    """Count how often the source of a damaged quote ranks first."""
     texts = posts["text"].to_list()
     random = np.random.default_rng(seed=3)
     quotable = [row for row, text in enumerate(texts) if 80 < len(text) < 300 and text.count(" ") > 12]
     sources = random.choice(quotable, QUOTES_PER_DAMAGE, replace=False)
 
-    def share_found(quotes: pa.Array, traversal: Traversal) -> str:
-        if traversal not in index.traversals:
-            return "…"
-        return f"{np.mean(index.search(quotes, 1, traversal).rows[:, 0] == sources):.1%}"
-
-    print(f"{'Source ranked first':30} {'Walk':>6} {'Scan':>6}")
+    print(f"{'Source ranked first':30} {'Found':>6}")
     for name, damage in DAMAGES_BY_NAME.items():
         quotes = pa.array([" ".join(damage(texts[source].split(), texts, random)) for source in sources])
-        print(f"{name:30} {share_found(quotes, Traversal.WALK):>6} {share_found(quotes, Traversal.SCAN):>6}")
+        print(f"{name:30} {np.mean(search(quotes, 1).rows[:, 0] == sources):6.1%}")
 
 
 def highlight_shared_windows(post: str, quote: str) -> Text:
@@ -245,7 +295,7 @@ def highlight_shared_windows(post: str, quote: str) -> Text:
     return highlighted
 
 
-def answer_quotes(index: PostIndex, posts: pd.DataFrame) -> None:
+def answer_quotes(search: PostSearch, posts: pd.DataFrame) -> None:
     """Answer queries with the closest posts, showing which parts of them match."""
     console = Console(highlight=False)
     while True:
@@ -253,7 +303,7 @@ def answer_quotes(index: PostIndex, posts: pd.DataFrame) -> None:
         if len(quote.strip()) < WINDOW_CHARACTERS:
             continue
         # Hacker News stores its posts as escaped HTML
-        found = index.search(pa.array([html.escape(quote)]), 3, index.traversals[0])
+        found = search(pa.array([html.escape(quote)]), 3)
         for row, distance in zip(found.rows[0], found.distances[0], strict=True):
             post = posts.iloc[int(row)]
             text = html.unescape(post["text"].replace("<p>", " ").replace("\n", " "))
@@ -264,7 +314,7 @@ def answer_quotes(index: PostIndex, posts: pd.DataFrame) -> None:
 Task = Literal["ask", "score"]
 """Things to do with searchable posts."""
 
-TASKS_BY_NAME: dict[Task, Callable[[PostIndex, pd.DataFrame], None]] = {
+TASKS_BY_NAME: dict[Task, Callable[[PostSearch, pd.DataFrame], None]] = {
     "ask": answer_quotes,
     "score": print_recognition_rates,
 }
@@ -279,19 +329,26 @@ def load_posts() -> pd.DataFrame:
     return posts.loc[posts["text"].str.len() > WINDOW_CHARACTERS]
 
 
-def main(pieces: Pieces, task: Task, device: Device) -> None:
-    """Load the posts, index them by their `pieces` on the `device`, and run the `task`."""
+def main(pieces: Pieces, task: Task, devices: str, threads: int, traversal: TraversalName | None = None) -> None:
+    """Load the posts, index them by their `pieces`, and run the `task`."""
+    setup = open_devices(pieces, devices, traversal or ("scan" if pieces == "words" else "walk"), threads)
     posts = load_posts()
-    executor = {"cpu": Executor.for_ram, "gpu": Executor.for_vram}[device]()
-    index = INDEXERS_BY_PIECES[pieces](pa.array(posts["text"]), device, executor)
+    search = INDEXERS_BY_PIECES[pieces](pa.array(posts["text"]), setup)
     print(f"Indexed {len(posts)} posts")
-    TASKS_BY_NAME[task](index, posts)
+    TASKS_BY_NAME[task](search, posts)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description="Find half-remembered comments", formatter_class=ArgumentDefaultsHelpFormatter)
     parser.add_argument("--pieces", choices=get_args(Pieces), default="windows", help="what the texts are compared by")
     parser.add_argument("--task", choices=get_args(Task), default="ask", help="what to do with the posts")
-    parser.add_argument("--device", choices=get_args(Device), default="cpu", help="where to index and search")
+    parser.add_argument(
+        "--traversal",
+        choices=get_args(TraversalName),
+        default=SUPPRESS,
+        help="how to find the closest posts (default: walk, or scan for words)",
+    )
+    parser.add_argument("--devices", default="cpu", help="where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     with suppress(EOFError, KeyboardInterrupt):
         main(**vars(parser.parse_args()))
