@@ -151,4 +151,23 @@ About half of the videos are in the public domain, and most others are under Cre
 We don't redistribute any, and `videos/videos.csv` lists the license, the author and the page of each one, to credit when you reuse it.
 The bridge film is [Tacoma Narrows Bridge destruction](https://commons.wikimedia.org/wiki/File:Tacoma_Narrows_Bridge_destruction.ogv), in the public domain.
 
+## In C
+
+The C version calls the same FFmpeg libraries, USearch and NumKong directly, and prints the same scores.
+[ForkUnion](https://github.com/ashvardanian/ForkUnion) hands out the files to threads, each of which decodes its own file and collects the pictures without locks.
+It also turns videos upright that phones stored sideways.
+
+You need CMake 4.3 or newer, the development files of FFmpeg, and GCC or Clang with C23 support.
+Run `clips.py` once before, as it cuts the damaged clips:
+
+```sh
+cmake -B build && cmake --build build --target clips
+build/clips
+build/clips --clip viral.mp4
+```
+
+`--traversal scan` compares every clip with all pictures instead of following the graph, `--threads` limits the CPU threads, and `--devices metal:0` or `--devices cuda:0,cuda:1` search on GPUs, once USearch is built with `-D USEARCH_METAL_ARCH=all` or `-D USEARCH_CUDA_ARCH=all`.
+FFmpeg still decodes on the CPU.
+On Metal, the search may also claim a source for up to 28% of the clips that have none, so prefer the CPU for now.
+
 Read more in [Abusing Vector Search](https://ashvardanian.com/posts/abusing-vector-search/), and about the engine at [USearch](https://www.unum.cloud/engines/usearch).
