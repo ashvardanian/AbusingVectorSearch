@@ -1,0 +1,291 @@
+/**
+ *  @file sparse-matmul/matmul.c99
+ *  @author Ash Vardanian
+ *  @date December 24, 2026
+ *  @brief Computes softmax(s * A @ B.T) @ B for a matrix B on an SSD, reading only the rows that matter.
+ *
+ *  C = A @ B.T is far larger than A and B, but few of its entries matter to the softmax. USearch
+ *  walks a graph on the SSD towards the largest ones, and returns C as a sparse matrix.
+ *
+ *  - @c build links the rows of B into graphs, one after another, each small enough for memory.
+ *  - @c multiply finds the large entries of C, and averages the rows of B they belong to.
+ *
+ *  Both use as many threads as OpenMP allows, so set @c OMP_NUM_THREADS to leave some cores free.
+ *
+ *  Matrices start with two 32-bit counts, of rows and columns, and hold @c f16 or @c bf16 numbers.
+ *  The result has the same layout and holds @c f32 numbers.
+ *
+ *  @code{.sh}
+ *  cmake -B build && cmake --build build --target matmul_c99
+ *  build/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
+ *  build/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
+ *  @endcode
+ */
+#include <math.h>   // `exp`, `fmax`, `HUGE_VAL`
+#include <stdint.h> // `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t`
+#include <stdio.h>  // `fopen`, `fread`, `fwrite`, `printf`, `snprintf`, `stderr`
+#include <stdlib.h> // `calloc`, `free`, `exit`, `strtoull`, `EXIT_SUCCESS`, `EXIT_FAILURE`
+#include <string.h> // `memcpy`, `strcmp`, `strlen`, `strrchr`
+
+#include <omp.h> // `omp_get_max_threads`, `omp_get_wtime`
+
+#include <usearch/dense_index.h> // `usearch_dense_insert`, `usearch_dense_multiply`, `usearch_dense_get`
+
+/** Rows of B linked into one graph, which takes 12.8 GB of memory for 200 columns. */
+static size_t const rows_per_part_k = 10000000;
+
+/** Rows of B read from its file at once, as the graph keeps a copy of its own. */
+static size_t const rows_per_insertion_k = 100000;
+
+/** Limits the table that finds rows of B by their numbers, with about 11 bytes for each. */
+static size_t const max_key_table_bytes_k = (size_t)4 << 30;
+
+/** Candidates a walk keeps in sight, as more make it slower and more accurate. */
+static size_t const graph_expansion_k = 256;
+
+/** Scales C before the softmax, called @c s above, as larger ones favor the most similar rows. */
+static double const softmax_sharpness_k = 100;
+
+/** Rows of B that weigh less than this share of the heaviest one are skipped. */
+static double const min_relative_weight_k = 1e-6;
+
+static void fail(char const* message) {
+    fprintf(stderr, "%s\n", message);
+    exit(EXIT_FAILURE);
+}
+
+static void check(usearch_outcome_t const* outcome) {
+    if (outcome->status != usearch_status_success_k) fail(outcome->message);
+}
+
+static void* allocate_zeros(size_t count, size_t bytes) {
+    void* const memory = calloc(count, bytes);
+    if (!memory) fail("Out of memory");
+    return memory;
+}
+
+static usearch_bytes_view_t view_text(char const* text) {
+    return (usearch_bytes_view_t) {(uint8_t const*)text, strlen(text)};
+}
+
+static size_t parse_rows(char const* text) {
+    char* end;
+    unsigned long long const rows = strtoull(text, &end, 10);
+    if (!rows || *end || rows > UINT32_MAX) fail("The number of rows must be a positive number");
+    return (size_t)rows;
+}
+
+static usearch_scalar_t parse_scalar(char const* name) {
+    if (!strcmp(name, "f16")) return usearch_scalar_f16_k;
+    if (!strcmp(name, "bf16")) return usearch_scalar_bf16_k;
+    fail("Matrices must hold f16 or bf16 numbers");
+    return usearch_scalar_unknown_k;
+}
+
+/** Opens a matrix, leaving the file at its first row. */
+static FILE* open_matrix(char const* path, size_t rows, size_t* columns) {
+    uint32_t shape[2];
+    FILE* const file = fopen(path, "rb");
+    if (!file || fread(shape, sizeof(shape), 1, file) != 1 || shape[0] < rows) fail("Can't read that many rows");
+    *columns = shape[1];
+    return file;
+}
+
+/** Reads the next rows of a matrix into 16-bit storage, whichever type they hold. */
+static usearch_rows_view_t read_rows(FILE* file, uint16_t* values, size_t rows, size_t columns,
+                                     usearch_scalar_t scalar) {
+    if (fread(values, columns * sizeof(uint16_t), rows, file) != rows) fail("Can't read the rows");
+    return (usearch_rows_view_t) {values, columns * sizeof(uint16_t), columns, scalar};
+}
+
+/** Links some rows of B in memory, with row numbers as keys, and saves the graph. */
+static void build_part(FILE* file, size_t first_row, size_t rows, size_t columns, usearch_scalar_t scalar,
+                       usearch_executor_t executor, char const* path) {
+    usearch_outcome_t outcome = {0};
+    usearch_dense_index_t index = NULL;
+    uint16_t* const values = allocate_zeros(rows_per_insertion_k * columns, sizeof(uint16_t));
+    usearch_key_t* const keys = allocate_zeros(rows_per_insertion_k, sizeof(usearch_key_t));
+    usearch_dense_init_ram(&(usearch_dense_init_ram_t) {.index = &index,
+                                                        .outcome = &outcome,
+                                                        .metric = usearch_dense_metric_inner_k,
+                                                        .quantization = scalar,
+                                                        .dimensions = columns});
+    check(&outcome);
+    usearch_dense_reserve(
+        &(usearch_dense_reserve_t) {.index = index, .executor = executor, .outcome = &outcome, .capacity = rows});
+    check(&outcome);
+    for (size_t done = 0, count; done != rows; done += count) {
+        count = rows - done < rows_per_insertion_k ? rows - done : rows_per_insertion_k;
+        for (size_t i = 0; i != count; ++i) {
+            uint64_t const row = first_row + done + i;
+            memcpy(&keys[i], &row, sizeof(row));
+        }
+        usearch_dense_insert(&(usearch_dense_insert_t) {.index = index,
+                                                        .executor = executor,
+                                                        .outcome = &outcome,
+                                                        .count = count,
+                                                        .keys = {keys, sizeof(usearch_key_t)},
+                                                        .vectors = read_rows(file, values, count, columns, scalar)});
+        check(&outcome);
+    }
+    usearch_dense_save(
+        &(usearch_dense_save_t) {.index = index, .executor = executor, .outcome = &outcome, .path = view_text(path)});
+    check(&outcome);
+    usearch_dense_free(index);
+    free(keys), free(values);
+}
+
+static long long count_file_bytes(char const* path) {
+    FILE* const file = fopen(path, "rb");
+    if (!file || fseek(file, 0, SEEK_END)) fail("Can't measure a part");
+    long long const bytes = ftell(file);
+    fclose(file);
+    return bytes;
+}
+
+static void build(char const* matrix_path, size_t rows, usearch_scalar_t scalar, char const* index_path) {
+    size_t columns;
+    FILE* const matrix = open_matrix(matrix_path, rows, &columns);
+    usearch_outcome_t outcome = {0};
+    usearch_executor_t executor = NULL;
+    usearch_executor_for_ram(&(usearch_executor_for_ram_t) {.executor = &executor,
+                                                            .outcome = &outcome,
+                                                            .threads = (size_t)omp_get_max_threads()});
+    check(&outcome);
+
+    // The manifest names the files of all parts, relative to its own folder
+    FILE* const manifest = fopen(index_path, "w");
+    if (!manifest) fail("Can't write the index");
+    size_t const path_capacity = strlen(index_path) + sizeof(".4294967295.safegraphs");
+    char* const part_path = allocate_zeros(path_capacity, 1);
+    char const* const last_slash = strrchr(index_path, '/');
+    size_t const folder_length = last_slash ? (size_t)(last_slash - index_path) + 1 : 0;
+    double const started = omp_get_wtime();
+    fprintf(manifest, "{\"files\":[");
+    for (size_t first_row = 0, count; first_row != rows; first_row += count) {
+        count = rows - first_row < rows_per_part_k ? rows - first_row : rows_per_part_k;
+        snprintf(part_path, path_capacity, "%s.%zu.safegraphs", index_path, first_row / rows_per_part_k);
+        build_part(matrix, first_row, count, columns, scalar, executor, part_path);
+        fprintf(manifest, "%s{\"path\":\"%s\",\"bytes\":%lld,\"nodes\":%zu}", first_row ? "," : "",
+                part_path + folder_length, count_file_bytes(part_path), count);
+        printf("Linked %zu of %zu rows after %.0f s\n", first_row + count, rows, omp_get_wtime() - started);
+        fflush(stdout);
+    }
+    fprintf(manifest, "]}");
+    if (fclose(manifest)) fail("Can't write the index");
+    fclose(matrix);
+    free(part_path);
+    usearch_executor_free(executor);
+}
+
+/** Averages the rows of B by the softmax of one row of C, and returns how many rows it read. */
+static size_t average_rows(usearch_dense_index_t index, usearch_arena_t arena, usearch_key_t const* keys,
+                           double const* products, size_t entries, float* average, size_t columns) {
+    double largest = -HUGE_VAL, total = 0;
+    size_t rows_read = 0;
+    double* const sums = allocate_zeros(columns, sizeof(double));
+    for (size_t entry = 0; entry != entries; ++entry) largest = fmax(largest, products[entry]);
+    for (size_t entry = 0; entry != entries; ++entry) {
+        double const weight = exp(softmax_sharpness_k * (products[entry] - largest));
+        if (weight < min_relative_weight_k) continue;
+        usearch_outcome_t outcome = {0};
+        usearch_rows_view_t row = {0};
+        usearch_dense_get(&(usearch_dense_get_t) {.index = index,
+                                                  .outcome = &outcome,
+                                                  .key = keys[entry],
+                                                  .vectors = &row,
+                                                  .arena = arena,
+                                                  .outputs_scalar = usearch_scalar_f32_k});
+        check(&outcome);
+        float const* const values = row.data;
+        for (size_t column = 0; column != columns; ++column) sums[column] += weight * values[column];
+        total += weight, ++rows_read;
+    }
+    for (size_t column = 0; column != columns; ++column) average[column] = (float)(sums[column] / total);
+    free(sums);
+    return rows_read;
+}
+
+static void multiply(char const* matrix_path, size_t rows, usearch_scalar_t scalar, char const* index_path,
+                     char const* result_path) {
+    size_t columns;
+    FILE* const matrix = open_matrix(matrix_path, rows, &columns);
+    uint16_t* const values = allocate_zeros(rows * columns, sizeof(uint16_t));
+    usearch_rows_view_t const a = read_rows(matrix, values, rows, columns, scalar);
+    fclose(matrix);
+
+    usearch_outcome_t outcome = {0};
+    usearch_executor_t executor = NULL;
+    usearch_dense_index_t index = NULL;
+    usearch_arena_t arena = NULL;
+    usearch_executor_for_nvme(&(usearch_executor_for_nvme_t) {.executor = &executor,
+                                                              .outcome = &outcome,
+                                                              .threads = (size_t)omp_get_max_threads()});
+    check(&outcome);
+    double const started = omp_get_wtime();
+    usearch_dense_view_nvme(&(usearch_dense_view_nvme_t) {.index = &index,
+                                                          .executor = executor,
+                                                          .outcome = &outcome,
+                                                          .path = view_text(index_path),
+                                                          .key_table_limit = max_key_table_bytes_k});
+    check(&outcome);
+    usearch_arena_init(&(usearch_arena_init_t) {.arena = &arena, .executor = executor, .outcome = &outcome});
+    check(&outcome);
+
+    double const opened = omp_get_wtime();
+    usearch_matches_tape_view_t c = {0};
+    usearch_dense_multiply(&(usearch_dense_multiply_t) {.index = index,
+                                                        .executor = executor,
+                                                        .outcome = &outcome,
+                                                        .count = rows,
+                                                        .left = a,
+                                                        .products = &c,
+                                                        .arena = arena,
+                                                        .expansion_factor = graph_expansion_k});
+    check(&outcome);
+    double const multiplied = omp_get_wtime();
+
+    // Without an executor every thread reads rows on its own, so the SSD serves many at once
+    float* const averages = allocate_zeros(rows * columns, sizeof(float));
+    size_t rows_read = 0;
+#pragma omp parallel reduction(+ : rows_read)
+    {
+        usearch_outcome_t thread_outcome = {0};
+        usearch_arena_t thread_arena = NULL;
+        usearch_arena_init(&(usearch_arena_init_t) {.arena = &thread_arena, .outcome = &thread_outcome});
+        check(&thread_outcome);
+#pragma omp for schedule(dynamic)
+        for (size_t row = 0; row < rows; ++row)
+            rows_read += average_rows(index, thread_arena, c.keys + c.offsets[row], c.scores + c.offsets[row],
+                                      c.offsets[row + 1] - c.offsets[row], averages + row * columns, columns);
+        usearch_arena_free(thread_arena);
+    }
+    double const averaged = omp_get_wtime();
+
+    printf("Opened B in %.0f ms\n", (opened - started) * 1000);
+    printf("Found %.0f entries of C per row of A, at %.0f rows/s\n", (double)c.offsets[rows] / (double)rows,
+           (double)rows / (multiplied - opened));
+    printf("Averaged %.0f rows of B per row of A, at %.0f rows/s\n", (double)rows_read / (double)rows,
+           (double)rows / (averaged - multiplied));
+
+    uint32_t const shape[2] = {(uint32_t)rows, (uint32_t)columns};
+    FILE* const result = fopen(result_path, "wb");
+    if (!result || fwrite(shape, sizeof(shape), 1, result) != 1 ||
+        fwrite(averages, columns * sizeof(float), rows, result) != rows || fclose(result))
+        fail("Can't write the result");
+    free(averages), free(values);
+    usearch_arena_free(arena);
+    usearch_dense_free(index);
+    usearch_executor_free(executor);
+}
+
+int main(int count, char** arguments) {
+    if (count == 6 && !strcmp(arguments[1], "build"))
+        build(arguments[2], parse_rows(arguments[3]), parse_scalar(arguments[4]), arguments[5]);
+    else if (count == 7 && !strcmp(arguments[1], "multiply"))
+        multiply(arguments[2], parse_rows(arguments[3]), parse_scalar(arguments[4]), arguments[5], arguments[6]);
+    else
+        fail("Usage: matmul_c99 build <B> <rows> <f16|bf16> <index>\n"
+             "       matmul_c99 multiply <A> <rows> <f16|bf16> <index> <result>");
+    return EXIT_SUCCESS;
+}

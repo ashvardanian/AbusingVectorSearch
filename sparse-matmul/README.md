@@ -21,6 +21,7 @@ Each dimension can be sparse, and every library skips other parts of it:
 | NumPy                            | All            | All               | All           | `matmul.py`  |
 | NumKong, dense                   | All            | All               | All           | `matmul.py`  |
 | USearch, dense                   | All            | __Closest found__ | All           | `matmul.py`  |
+| USearch, dense, on SSDs          | All            | __Closest found__ | All           | `matmul.c99` |
 | USearch, NumKong's sparse dot    | All            | __Closest found__ | __Non-zeros__ | `matmul.cpp` |
 | Gustavson's algorithm            | All            | __Sharing K__     | __Non-zeros__ | `matmul.cpp` |
 | MKL, cuSPARSE, GraphBLAS: SpGEMM | All            | __Sharing K__     | __Non-zeros__ | …            |
@@ -121,6 +122,62 @@ So a graph only makes sense when many products share the same `B`.
 The sharpness matters just as much.
 A softer softmax spreads its weight over many more rows, and no short walk can stand in for them: with 1 million images and a sharpness of 30, the typical error of a walk of 256 is 42%.
 
+## Matrices on SSDs
+
+`matmul.c99` keeps `B` on an SSD, so it can be larger than memory.
+The first command links the rows of `B` into graphs, one after another, and saves each with a copy of its rows.
+The second one walks them, so it only reads the rows on the way, while a dense product has to read all of `B`:
+
+```c
+// Traditional: read every row of B, a tile at a time, and compute all entries of C
+cblas_gemm_f16f16f32(CblasRowMajor, CblasNoTrans, CblasTrans, m, n, k, 1, a, k, b, k, 0, c, n);
+
+// Alternative: read the closest rows of B, and compute their entries of C
+usearch_dense_multiply(&(usearch_dense_multiply_t) {.index = index,
+                                                    .executor = executor,
+                                                    .outcome = &outcome,
+                                                    .count = m,
+                                                    .left = a,
+                                                    .products = &c,
+                                                    .arena = arena,
+                                                    .expansion_factor = 256});
+```
+
+These are the same 10 million images, for different numbers of texts:
+
+| Rows of `A` | MKL, time | Graph, time | MKL, read | Graph, read | Graph, median error | Graph, worst 10% |
+| ----------: | --------: | ----------: | --------: | ----------: | ------------------: | ---------------: |
+|           1 |    0.59 s |      0.31 s |    4.0 GB |      0.2 GB |              3.7e-3 |                … |
+|          10 |    0.60 s |      1.26 s |    4.0 GB |      0.4 GB |              3.1e-2 |           2.8e-1 |
+|          30 |    0.60 s |      1.72 s |    4.0 GB |      0.6 GB |              1.4e-2 |           2.3e-1 |
+|         100 |    0.84 s |      5.17 s |    4.0 GB |      1.5 GB |              2.5e-2 |           2.5e-1 |
+|       1,000 |    6.65 s |     46.29 s |    4.0 GB |     13.0 GB |              2.6e-2 |           2.6e-1 |
+
+> Intel Core i9-13950HX with a Crucial T710, 20 threads, `f16` inputs, walks of 256, and a sharpness of 100.
+> Medians of three rounds, starting with nothing cached, and errors relative to MKL.
+
+The dense way is oneMKL 2026.3, whose `cblas_gemm_f16f16f32` takes `f16` rows as they are.
+Each thread reads its own tiles of 2,560 rows of `B` with `O_DIRECT`, multiplies them, and adds up the softmax.
+That comparison program isn't included here.
+
+The graph only wins for a single row of `A`, and loses from ten rows on, even where it reads less.
+It reads small pieces from all over the SSD, while MKL reads long ones in order.
+Most of its time goes into rows that a walk has already read, as the C interface returns products, but not rows, so averaging them reads them again.
+So on a fast SSD, read all of `B`, unless you multiply very few rows of `A` at a time.
+
+The graph also has to be linked first, and only then does it need little memory:
+
+| Step                          |  Time |  Memory | Written to the SSD |
+| :---------------------------- | ----: | ------: | -----------------: |
+| Linking `B`                   | 225 s | 12.8 GB |             5.4 GB |
+| Multiplying 1,000 rows of `A` |  46 s |  0.4 GB |                  … |
+
+> The same PC, with all 10 million rows in one graph.
+
+Larger matrices are split into graphs of 10 million rows, so linking never takes more memory than that.
+Every walk then visits all of the graphs, which takes longer.
+If your rows are longer, or your memory is smaller, lower `rows_per_part_k` at the top of the program.
+
 ## Sparse Rows
 
 The C++ program also skips along K.
@@ -201,5 +258,33 @@ build/matmul
 ```
 
 Use `--left` and `--right` to multiply your own files in the same format, and `--threads` to leave some cores free.
+
+## Running on SSDs
+
+You need the same tools as for C++, and OpenMP.
+CMake skips the program your compilers can't build, and says so.
+It runs on Linux and macOS, though only small matrices were tried on macOS, and Windows is untested.
+
+It reads `f16` or `bf16`, so convert the images and texts that you downloaded for Python, with `uv run --no-project --with numpy python`:
+
+```python
+import numpy as np
+
+for name in ("base.10M", "query.10K"):
+    with open(f"{name}.fbin", "rb") as wide, open(f"{name}.f16.bin", "wb") as narrow:
+        narrow.write(wide.read(8))  # The numbers of rows and columns stay as they are
+        while block := wide.read(1 << 24):
+            narrow.write(np.frombuffer(block, np.float32).astype(np.float16).tobytes())
+```
+
+Then link the 10 million images, which takes 12.8 GB of memory, and multiply:
+
+```sh
+cmake -B build && cmake --build build --target matmul_c99
+build/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
+build/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
+```
+
+The compiler of macOS comes without OpenMP, so install it with `brew install libomp`, and add `-D OpenMP_ROOT=$(brew --prefix libomp)` to the first command.
 
 Read more in the article on [abusing vector search](https://ashvardanian.com/posts/abusing-vector-search/), or about the engine at https://www.unum.cloud/engines/usearch.

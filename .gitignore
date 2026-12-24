@@ -9,6 +9,7 @@
 *.log
 *.mp4
 *.onnx
+*.safegraphs
 *.tgz
 *.tif
 *.webm
