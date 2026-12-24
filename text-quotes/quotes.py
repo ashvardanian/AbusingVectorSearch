@@ -45,7 +45,7 @@ import stringzilla as sz
 from numpy.typing import NDArray
 from rich.console import Console
 from rich.text import Text
-from transformers import BertTokenizer
+from tokenizers import Tokenizer
 from usearch import DenseIndex, DenseMetric, Executor, Matches, Scalar, SequenceIndex, SequenceMetric, Traversal
 from usearch.keys import keys_to_integers
 
@@ -81,14 +81,17 @@ def index_windows(texts: pa.Array, device: Device, executor: Executor) -> Search
 
 def index_tokens(texts: pa.Array, device: Device, executor: Executor) -> Search:
     """Store which BERT tokens every text has as packed bits, compared by their Jaccard distance."""
-    tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
+    tokenizer = Tokenizer.from_pretrained("bert-base-uncased")
+    tokenizer.enable_truncation(max_length=512)
 
     def pack_tokens(texts: pa.Array) -> NDArray[np.uint8]:
-        batch = tokenizer(texts.to_pylist(), truncation=True, add_special_tokens=False)
-        bits = np.zeros((len(texts), TOKEN_BITS), dtype=np.bool_)
-        for row, tokens in zip(bits, batch["input_ids"], strict=True):
-            row[np.array(tokens, dtype=np.int64) % TOKEN_BITS] = True
-        return np.packbits(bits, axis=1)
+        encodings = tokenizer.encode_batch_fast(texts.to_pylist(), add_special_tokens=False)
+        packed = np.empty((len(texts), TOKEN_BITS // 8), dtype=np.uint8)
+        for row, encoding in zip(packed, encodings, strict=True):
+            bits = np.zeros(TOKEN_BITS, dtype=np.bool_)
+            bits[np.array(encoding.ids, dtype=np.uint16) % TOKEN_BITS] = True
+            row[:] = np.packbits(bits)
+        return packed
 
     make_index = {"cpu": DenseIndex.init_ram, "gpu": DenseIndex.init_vram}[device]
     engine = make_index(TOKEN_BITS, DenseMetric.JACCARD, Scalar.U1X8).on(executor)

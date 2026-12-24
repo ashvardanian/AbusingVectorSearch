@@ -12,7 +12,7 @@ dependencies = [
   "pyarrow>=27,<28",
   "rich>=15,<16",
   "stringzilla>=6.0.0rc1,<7",
-  "transformers>=5,<6",
+  "tokenizers>=0.23,<1",
   "usearch>=3.0.0rc1,<4",
 ]
 
