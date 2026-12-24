@@ -1,0 +1,13 @@
+[workspace]
+authors = ["Ash Vardanian"]
+channels = ["conda-forge", "https://conda.modular.com/max"]
+description = "Abusing Vector Search for multiplying matrices without visiting most rows"
+homepage = "https://github.com/ashvardanian/AbusingVectorSearch"
+license = "Apache-2.0"
+name = "sparse-matmul"
+platforms = ["osx-arm64"]
+version = "3.0.0"
+
+[dependencies]
+max = ">=26.8,<26.9"
+mojo = ">=1.3.0,<1.4"

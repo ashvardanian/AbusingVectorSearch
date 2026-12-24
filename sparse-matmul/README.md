@@ -18,17 +18,19 @@ c = index.on(executor).multiply(a, 0, expansion_factor=256)
 `C` has M x N entries, and each one sums K products, so the full work is M x N x K.
 Each dimension can be sparse, and every library skips other parts of it:
 
-| Library                          | M, rows of `A` | N, rows of `B`    | K, columns    | Used in      |
-| :------------------------------- | :------------- | :---------------- | :------------ | :----------- |
-| NumPy                            | All            | All               | All           | `matmul.py`  |
-| NumKong, dense                   | All            | All               | All           | `matmul.py`  |
-| USearch, dense                   | All            | __Closest found__ | All           | `matmul.py`  |
-| USearch, dense, on SSDs          | All            | __Closest found__ | All           | `matmul.c99` |
-| USearch, dense, on SSDs          | All            | __Closest found__ | All           | `matmul.f90` |
-| USearch, NumKong's sparse dot    | All            | __Closest found__ | __Non-zeros__ | `matmul.cpp` |
-| Gustavson's algorithm            | All            | __Sharing K__     | __Non-zeros__ | `matmul.cpp` |
-| MKL, cuSPARSE, GraphBLAS: SpGEMM | All            | __Sharing K__     | __Non-zeros__ | …            |
-| cuSPARSE, GraphBLAS: SDDMM       | __Listed__     | __Listed__        | All           | …            |
+| Library                          | M, rows of `A` | N, rows of `B`    | K, columns    | Used in       |
+| :------------------------------- | :------------- | :---------------- | :------------ | :------------ |
+| NumPy                            | All            | All               | All           | `matmul.py`   |
+| NumKong, dense                   | All            | All               | All           | `matmul.py`   |
+| MAX, dense                       | All            | All               | All           | `matmul.mojo` |
+| USearch, dense                   | All            | __Closest found__ | All           | `matmul.py`   |
+| USearch, dense                   | All            | __Closest found__ | All           | `matmul.mojo` |
+| USearch, dense, on SSDs          | All            | __Closest found__ | All           | `matmul.c99`  |
+| USearch, dense, on SSDs          | All            | __Closest found__ | All           | `matmul.f90`  |
+| USearch, NumKong's sparse dot    | All            | __Closest found__ | __Non-zeros__ | `matmul.cpp`  |
+| Gustavson's algorithm            | All            | __Sharing K__     | __Non-zeros__ | `matmul.cpp`  |
+| MKL, cuSPARSE, GraphBLAS: SpGEMM | All            | __Sharing K__     | __Non-zeros__ | …             |
+| cuSPARSE, GraphBLAS: SDDMM       | __Listed__     | __Listed__        | All           | …             |
 
 > "Sharing K" skips rows of `B` without a common non-zero column, so the product stays exact.
 > "Listed" computes only the entries of `C` that the caller asks for.
@@ -298,6 +300,21 @@ To use a GPU, build both libraries with its kernels, like these for Apple:
 uv run --config-settings-package numkong:cmake.define.NUMKONG_METAL_ARCH=all \
     --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all matmul.py --devices metal:0
 ```
+
+## Running Mojo
+
+You need [Pixi](https://pixi.sh/), which installs Mojo and MAX, and the same CMake and compiler as above, which first build USearch as a shared library:
+
+```sh
+cmake -B build_release && cmake --build build_release --target usearch_shared
+pixi run mojo build --Werror -I build_release/_deps/usearch-src/mojo -Xlinker -rpath -Xlinker "$PWD/build_release" \
+    matmul.mojo -o build_release/matmul_mojo
+build_release/matmul_mojo
+```
+
+It compares the matrix product of MAX with the same walks over the same kind of measurements, and its errors match those of `matmul.py`.
+The flags are the same, too, except for `--left`, `--right` and `--devices`.
+The program was only tested on macOS.
 
 ## Running C++
 

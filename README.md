@@ -13,7 +13,7 @@ In a broad range of search engines, there is one particularly malleable, called 
 - [`log-lines`](log-lines/): analyzing logs of your Kubernetes cluster through large-scale hashing and MinHashes, in Go and Python.
 - [`bio-molecules`](bio-molecules/): analyzing geometric shapes of biological molecules, as well as sequence alignments, on CPUs and GPUs, in Python, Mojo, and Wolfram.
 - [`face-biometrics`](face-biometrics/): recognizing faces and rejecting strangers, with [OpenCV](https://opencv.org), [ONNX Runtime](https://onnxruntime.ai), and [NumKong](https://github.com/ashvardanian/NumKong), in Python and C++23.
-- [`sparse-matmul`](sparse-matmul/): last but not least, sparse matrix multiplications on CPUs, GPUs, and SSDs, in Python, C99, C++23, and Fortran.
+- [`sparse-matmul`](sparse-matmul/): last but not least, sparse matrix multiplications on CPUs, GPUs, and SSDs, in Python, Mojo, C99, C++23, and Fortran.
 
 Each folder is its own project, with its own README, datasets, and benchmarks against exact baselines.
 The Python ones only need [uv](https://docs.astral.sh/uv/) and a C++ compiler:
