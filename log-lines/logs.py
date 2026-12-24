@@ -43,19 +43,19 @@ from numpy.typing import NDArray
 from usearch import DenseIndex, DenseMetric, Scalar, SequenceIndex, SequenceMetric
 
 
-WORD_BITS = 1024
-"""Bits per line, enough for its few dozen words to rarely share one."""
+BITS_PER_LINE = 1024
+"""Enough for the few dozen words of a line to rarely share a bit."""
 
-SKETCH_BYTES = 512
-"""MinHashes per line, one byte each, as many as USearch keeps for a text."""
+MINHASHES_PER_LINE = 512
+"""As many as USearch keeps for a text, one byte each."""
 
-WINDOWS = (5, 8)
-"""Lengths of the byte windows in a MinHash, the same that USearch compares texts by."""
+WINDOW_BYTES = (5, 8)
+"""Lengths of the windows in a MinHash, the same that USearch compares texts by."""
 
-RAREST_LINES = 5
-"""How many of the 2,000 lines of a system a template may have to count as rare."""
+MAX_LINES_PER_RARE_TEMPLATE = 5
+"""Out of the 2,000 labeled lines of a system."""
 
-TUNING_SYSTEMS = {
+DRAIN_ACCURACY_ON_TUNING_SYSTEMS = {
     "BGL": 0.9625,
     "HDFS": 0.9975,
     "Hadoop": 0.9475,
@@ -68,7 +68,7 @@ TUNING_SYSTEMS = {
 """Systems the thresholds are picked on, with the accuracy that the authors of Drain published:
 https://github.com/logpai/logparser/blob/main/logparser/Drain/README.md"""
 
-REPORTED_SYSTEMS = {
+DRAIN_ACCURACY_ON_HELD_OUT_SYSTEMS = {
     "Android": 0.911,
     "Apache": 1.0,
     "HPC": 0.887,
@@ -81,14 +81,14 @@ REPORTED_SYSTEMS = {
 """Systems that no choice was made on, with the same published accuracy."""
 
 
-class Placements(NamedTuple):
+class LinePlacements(NamedTuple):
     """The group of every line, negative for a blank one, and its distance to the closest line before it."""
 
     groups: NDArray[np.int64]
     distances: NDArray[np.float64]
 
 
-class Memory(Protocol):
+class LineMemory(Protocol):
     """Remembers lines with their groups, and finds the closest one."""
 
     def encode(self, lines: sz.Strings) -> Any:  # noqa: ANN401
@@ -104,7 +104,7 @@ class Memory(Protocol):
         ...
 
 
-class Mask:
+class LineMask:
     """Regular expressions with what to write in place of their matches, all in one pass over a text."""
 
     def __init__(self, replacements: dict[str, str]) -> None:
@@ -120,41 +120,41 @@ class Mask:
         return sz.split(masked[: ends[-1]].data, "\n")
 
 
-WORD = sz.RegexEngine(sz.Strings([r'[=:,;()\[\]"]|[^\s=:,;()\[\]"]+']))
+WORD_ENGINE = sz.RegexEngine(sz.Strings([r'[=:,;()\[\]"]|[^\s=:,;()\[\]"]+']))
 """Runs without spaces, and the punctuation around values as words of its own."""
 
-WORD_WITH_DIGITS = r'[^\s=:,;()\[\]"]*[0-9][^\s=:,;()\[\]"]*'
+WORD_WITH_DIGITS_PATTERN = r'[^\s=:,;()\[\]"]*[0-9][^\s=:,;()\[\]"]*'
 """What differs between lines that say the same thing."""
 
-WORDS_MASK = Mask({WORD_WITH_DIGITS: "#"})
+WORDS_WITH_DIGITS_MASK = LineMask({WORD_WITH_DIGITS_PATTERN: "#"})
 """Leaves only what lines that say the same thing share."""
 
 
-def hash_all(texts: sz.Strings) -> NDArray[np.uint64]:
+def hash_texts(texts: sz.Strings) -> NDArray[np.uint64]:
     """Hash every text."""
     hashes = np.empty(len(texts), dtype=np.uint64)
     texts.hashes(out=hashes)
     return hashes
 
 
-def encode_words(lines: sz.Strings) -> NDArray[np.uint8]:
+def encode_words_as_bits(lines: sz.Strings) -> NDArray[np.uint8]:
     """Set one bit per distinct word of every line."""
     # No word is empty, and the pages of unused rows are never touched
     words, ends = np.empty((lines.tape_nbytes, 4), dtype=np.uint64), np.empty(len(lines) + 1, dtype=np.uint64)
-    WORD.find(lines, words, ends)
+    WORD_ENGINE.find(lines, words, ends)
     words = words[: ends[-1]]
-    bits = np.zeros((len(lines), WORD_BITS), dtype=np.bool_)
-    bits[words[:, 0], hash_all(lines.matched(words)) % WORD_BITS] = True
+    bits = np.zeros((len(lines), BITS_PER_LINE), dtype=np.bool_)
+    bits[words[:, 0], hash_texts(lines.matched(words)) % BITS_PER_LINE] = True
     return np.packbits(bits, axis=1, bitorder="little")
 
 
-class BitsGraph:
+class WordBitsGraphWalk:
     """Word bits in a USearch graph, which many lines of one group enter under the same key."""
 
     def __init__(self) -> None:
         """Start with an empty index."""
-        self.index = DenseIndex.init_ram(WORD_BITS, DenseMetric.JACCARD, Scalar.U1X8)
-        self.encode = encode_words
+        self.index = DenseIndex.init_ram(BITS_PER_LINE, DenseMetric.JACCARD, Scalar.U1X8)
+        self.encode = encode_words_as_bits
 
     def closest(self, encoded: NDArray[np.uint8]) -> tuple[int, float]:
         """Walk the graph towards the line."""
@@ -168,7 +168,7 @@ class BitsGraph:
         self.index.insert([group], encoded, dtype=Scalar.U1X8)
 
 
-class WindowsGraph:
+class ByteWindowsGraphWalk:
     """Texts in a USearch graph, compared by the share of the new line's windows that the old one lacks."""
 
     def __init__(self) -> None:
@@ -192,7 +192,7 @@ class WindowsGraph:
         self.index.insert([group], encoded)
 
 
-class Scan:
+class ExactScan:
     """Rows of a NumKong tensor, all compared to the new line."""
 
     def __init__(self, metric: Callable[..., object], largest: int, rows: nk.Tensor) -> None:
@@ -221,60 +221,60 @@ class Scan:
         np.asarray(self.rows)[-1] = encoded
 
 
-class BitsScan(Scan):
+class WordBitsExactScan(ExactScan):
     """Word bits compared to all others by their Jaccard distance."""
 
     def __init__(self) -> None:
         """Start with no rows."""
-        super().__init__(nk.jaccard, 1, nk.empty((0, WORD_BITS), dtype="uint1"))
-        self.encode = encode_words
+        super().__init__(nk.jaccard, 1, nk.empty((0, BITS_PER_LINE), dtype="uint1"))
+        self.encode = encode_words_as_bits
 
 
-class MinhashScan(Scan):
+class MinhashExactScan(ExactScan):
     """MinHashes compared to all others by the share of them that differ, close to the Jaccard distance."""
 
     def __init__(self) -> None:
         """Start with no rows."""
-        super().__init__(nk.hamming, SKETCH_BYTES, nk.empty((0, SKETCH_BYTES), dtype="uint8"))
-        self.engine = sz.NgramsEngine(sz.Strings([]), WINDOWS)
+        super().__init__(nk.hamming, MINHASHES_PER_LINE, nk.empty((0, MINHASHES_PER_LINE), dtype="uint8"))
+        self.engine = sz.NgramsEngine(sz.Strings([]), WINDOW_BYTES)
 
     def encode(self, lines: sz.Strings) -> NDArray[np.uint8]:
         """Keep the smallest hashes of the byte windows."""
-        sketches = np.empty((len(lines), SKETCH_BYTES), dtype=np.uint8)
+        sketches = np.empty((len(lines), MINHASHES_PER_LINE), dtype=np.uint8)
         self.engine.sketches(lines, sketches)
         return sketches
 
 
-class Method(NamedTuple):
+class GroupingMethod(NamedTuple):
     """A kind of memory, and the threshold that groups best on the tuning systems."""
 
-    make_memory: Callable[[], Memory]
+    make_memory: Callable[[], LineMemory]
     threshold: float
 
 
-MethodName = Literal["bits-graph", "bits-scan", "minhash-scan", "windows-graph"]
+GroupingMethodName = Literal["bits-graph", "bits-scan", "minhash-scan", "windows-graph"]
 """Ways to compare a line to those before it."""
 
-METHODS: dict[MethodName, Method] = {
-    "bits-graph": Method(BitsGraph, 0.21),
-    "bits-scan": Method(BitsScan, 0.21),
-    "minhash-scan": Method(MinhashScan, 0.01),
-    "windows-graph": Method(WindowsGraph, 0.01),
+GROUPING_METHODS: dict[GroupingMethodName, GroupingMethod] = {
+    "bits-graph": GroupingMethod(WordBitsGraphWalk, 0.21),
+    "bits-scan": GroupingMethod(WordBitsExactScan, 0.21),
+    "minhash-scan": GroupingMethod(MinhashExactScan, 0.01),
+    "windows-graph": GroupingMethod(ByteWindowsGraphWalk, 0.01),
 }
 """Memory and threshold behind each method."""
 
 
-class Grouper:
+class LineGrouper:
     """Assigns lines to groups in the order they arrive."""
 
-    def __init__(self, memory: Memory, threshold: float) -> None:
+    def __init__(self, memory: LineMemory, threshold: float) -> None:
         """Start with no groups, and open one for each line further than the threshold from all before it."""
         self.memory, self.threshold, self.groups = memory, threshold, 0
         self.seen: dict[Any, int] = {sz.hash(""): -1}
 
-    def place(self, lines: sz.Strings) -> Placements:
+    def place(self, lines: sz.Strings) -> LinePlacements:
         """Let every masked line join the group of the closest line so far, or open a new group."""
-        hashes, distances = hash_all(lines), np.zeros(len(lines))
+        hashes, distances = hash_texts(lines), np.zeros(len(lines))
         _, first, copies = np.unique(hashes, return_index=True, return_inverse=True)
         unseen = [line for line in np.sort(first) if hashes[line] not in self.seen]
         encoded = self.memory.encode(sz.Strings(lines[int(line)] for line in unseen))
@@ -287,11 +287,11 @@ class Grouper:
                 self.memory.insert(encoded[row : row + 1], group)
             self.seen[hashes[line]], distances[line] = group, distance
         groups = np.fromiter((self.seen[text] for text in hashes[first]), dtype=np.int64, count=len(first))
-        return Placements(groups[copies], distances)
+        return LinePlacements(groups[copies], distances)
 
 
 @dataclass
-class Group:
+class LineGroup:
     """Lines that say the same thing, shown by the first of them."""
 
     line: int
@@ -300,7 +300,7 @@ class Group:
     count: int = 0
 
 
-def read_texts() -> Iterator[str]:
+def read_whole_lines() -> Iterator[str]:
     """Yield the whole lines that have arrived on the standard input, so a live log is grouped while it grows."""
     rest = b""
     with open(sys.stdin.fileno(), "rb") as file:
@@ -312,15 +312,15 @@ def read_texts() -> Iterator[str]:
         yield rest.decode(errors="replace")
 
 
-def group_input(grouper: Grouper, skip_fields: int, top: int) -> None:
+def group_arriving_lines(grouper: LineGrouper, skip_fields: int, top: int) -> None:
     """Read a log from the standard input, printing new lines as they arrive and a summary at the end."""
-    groups: list[Group] = []
+    groups: list[LineGroup] = []
     space = r"[^\S\n]"
     # A line without enough columns has nothing to compare
     columns = rf"(?m)^(?:{space}*(?:\S+{space}+){{{skip_fields}}}|.+)" if skip_fields else rf"(?m)^{space}+"
-    mask = Mask({columns: "", rf"(?m){space}+$": "", WORD_WITH_DIGITS: "#"})
+    mask = LineMask({columns: "", rf"(?m){space}+$": "", WORD_WITH_DIGITS_PATTERN: "#"})
     lines_before = 1
-    for text in read_texts():
+    for text in read_whole_lines():
         lines = mask.split_lines(text)
         placed = grouper.place(lines)
         for group, line, count in zip(*np.unique(placed.groups, return_index=True, return_counts=True), strict=True):
@@ -328,7 +328,7 @@ def group_input(grouper: Grouper, skip_fields: int, top: int) -> None:
                 continue
             if group == len(groups):
                 *_, message = str(sz.split(text, "\n")[int(line)]).rstrip().split(maxsplit=skip_fields)
-                opened = Group(lines_before + int(line), message, float(placed.distances[line]))
+                opened = LineGroup(lines_before + int(line), message, float(placed.distances[line]))
                 groups.append(opened)
                 print(f"line {opened.line} is new, {opened.distance:.0%} unlike the closest one before: {message}")
             groups[group].count += count
@@ -344,28 +344,28 @@ def group_input(grouper: Grouper, skip_fields: int, top: int) -> None:
         print(f"{group.distance:8.0%} line {group.line}: {group.text}")
 
 
-class Sample(NamedTuple):
+class LabeledLog(NamedTuple):
     """Lines of one system without dates and hosts, and the templates they were printed from."""
 
     text: str
     templates: Sequence[str]
 
 
-def load_samples(directory: Path, systems: Iterable[str]) -> list[Sample]:
-    """Read the labeled lines of every system."""
-    samples = []
+def load_labeled_logs(directory: Path, systems: Iterable[str]) -> list[LabeledLog]:
+    """Read the labeled log of every system."""
+    logs = []
     for system in systems:
         path = directory / f"{system}_2k.log_structured.csv"
         with path.open(encoding="utf-8", newline="") as file:
             records = [(record["Content"], record["EventId"]) for record in csv.DictReader(file)]
         lines, templates = zip(*records, strict=True)
-        samples.append(Sample("\n".join(lines), templates))
-    return samples
+        logs.append(LabeledLog("\n".join(lines), templates))
+    return logs
 
 
 @dataclass
-class Result:
-    """How well one method grouped several samples, and how it did at reporting new lines."""
+class GroupingResult:
+    """How well one method grouped several logs, and how it did at reporting new lines."""
 
     accuracies: list[float] = field(default_factory=list)
     rare_found: int = 0
@@ -383,53 +383,54 @@ def grouping_accuracy(templates: Sequence[str], groups: NDArray[Any]) -> float:
     return correct / len(templates)
 
 
-def count_alarms(result: Result, templates: Sequence[str], groups: NDArray[Any]) -> None:
+def count_new_line_alarms(result: GroupingResult, templates: Sequence[str], groups: NDArray[Any]) -> None:
     """Compare the lines reported as new to the first lines of the templates."""
     sizes, seen, opened = Counter(templates), set(), set()
     for template, group in zip(templates, groups, strict=True):
         is_new = group not in opened
         if template in seen:
             result.false_alarms += is_new
-        elif sizes[template] <= RAREST_LINES:
+        elif sizes[template] <= MAX_LINES_PER_RARE_TEMPLATE:
             result.rare_total += 1
             result.rare_found += is_new
         seen.add(template)
         opened.add(group)
 
 
-def group_equal(mask: Mask, text: str) -> NDArray[np.uint64]:
+def group_equal_lines(mask: LineMask, text: str) -> NDArray[np.uint64]:
     """Group only the lines that are equal once masked, as a baseline."""
-    return hash_all(mask.split_lines(text))
+    return hash_texts(mask.split_lines(text))
 
 
-def group_sample(make_memory: Callable[[], Memory], threshold: float, text: str) -> NDArray[np.int64]:
+def group_close_lines(make_memory: Callable[[], LineMemory], threshold: float, text: str) -> NDArray[np.int64]:
     """Group lines with an empty memory."""
-    return Grouper(make_memory(), threshold).place(WORDS_MASK.split_lines(text)).groups
+    return LineGrouper(make_memory(), threshold).place(WORDS_WITH_DIGITS_MASK.split_lines(text)).groups
 
 
-def measure(place: Callable[[str], NDArray[Any]], samples: list[Sample]) -> Result:
-    """Group every sample from scratch, and score it."""
-    result = Result()
-    for text, templates in samples:
+def group_and_score_logs(place: Callable[[str], NDArray[Any]], logs: list[LabeledLog]) -> GroupingResult:
+    """Group every log from scratch, and compare the groups to its templates."""
+    result = GroupingResult()
+    for text, templates in logs:
         start = time.perf_counter()
         groups = place(text)
         result.seconds += time.perf_counter() - start
         result.lines += len(groups)
         result.accuracies.append(grouping_accuracy(templates, groups))
-        count_alarms(result, templates, groups)
+        count_new_line_alarms(result, templates, groups)
     return result
 
 
-def pick_threshold(make_memory: Callable[[], Memory], samples: list[Sample]) -> float:
+def pick_most_accurate_threshold(make_memory: Callable[[], LineMemory], logs: list[LabeledLog]) -> float:
     """Return the first of the most accurate thresholds, none of them a ratio of small counts that rounding decides."""
     thresholds = [percent / 100 for percent in range(1, 62, 5)]
-    return max(
-        thresholds,
-        key=lambda threshold: fmean(measure(partial(group_sample, make_memory, threshold), samples).accuracies),
-    )
+
+    def mean_accuracy(threshold: float) -> float:
+        return fmean(group_and_score_logs(partial(group_close_lines, make_memory, threshold), logs).accuracies)
+
+    return max(thresholds, key=mean_accuracy)
 
 
-def print_results(title: str, systems: dict[str, float], results: dict[str, Result]) -> None:
+def print_accuracy_by_system(title: str, systems: dict[str, float], results: dict[str, GroupingResult]) -> None:
     """Print one column per method, and one row per system and per statistic."""
     print(f"\n{title:<22}" + "".join(f"{name:>15}" for name in results) + f"{'Drain':>15}")
     for row, (system, published) in enumerate(systems.items()):
@@ -446,37 +447,41 @@ def print_results(title: str, systems: dict[str, float], results: dict[str, Resu
     print(f"{'Lines per second':<22}" + "".join(f"{speed:>15,.0f}" for speed in speeds))
 
 
-def score(directory: Path) -> None:
+def compare_methods_on_labeled_logs(directory: Path) -> None:
     """Pick a threshold per method on some systems, and compare the methods on them and on the others."""
-    tuning, reported = (load_samples(directory, systems) for systems in (TUNING_SYSTEMS, REPORTED_SYSTEMS))
+    tuning = load_labeled_logs(directory, DRAIN_ACCURACY_ON_TUNING_SYSTEMS)
+    held_out = load_labeled_logs(directory, DRAIN_ACCURACY_ON_HELD_OUT_SYSTEMS)
     placers: dict[str, Callable[[str], NDArray[Any]]] = {
-        "digits-masked": partial(group_equal, Mask({r"[0-9]+": "#"})),
-        "words-masked": partial(group_equal, WORDS_MASK),
+        "digits-masked": partial(group_equal_lines, LineMask({r"[0-9]+": "#"})),
+        "words-masked": partial(group_equal_lines, WORDS_WITH_DIGITS_MASK),
     }
-    for name, method in METHODS.items():
-        threshold = pick_threshold(method.make_memory, tuning)
-        placers[name] = partial(group_sample, method.make_memory, threshold)
+    for name, method in GROUPING_METHODS.items():
+        threshold = pick_most_accurate_threshold(method.make_memory, tuning)
+        placers[name] = partial(group_close_lines, method.make_memory, threshold)
         print(f"{name} groups best under the threshold {threshold:.2f}")
-    for title, systems, samples in (
-        ("Tuned on", TUNING_SYSTEMS, tuning),
-        ("Held out", REPORTED_SYSTEMS, reported),
+    for title, systems, logs in (
+        ("Tuned on", DRAIN_ACCURACY_ON_TUNING_SYSTEMS, tuning),
+        ("Held out", DRAIN_ACCURACY_ON_HELD_OUT_SYSTEMS, held_out),
     ):
-        print_results(title, systems, {name: measure(place, samples) for name, place in placers.items()})
+        results = {name: group_and_score_logs(place, logs) for name, place in placers.items()}
+        print_accuracy_by_system(title, systems, results)
 
 
-def main(method: MethodName, threshold: float | None, skip_fields: int, top: int, labels: Path | None) -> None:
+def main(method: GroupingMethodName, threshold: float | None, skip_fields: int, top: int, labels: Path | None) -> None:
     """Score all methods if there are `labels`, or group the lines of the standard input."""
     if labels is not None:
-        score(labels)
+        compare_methods_on_labeled_logs(labels)
         return
-    chosen = METHODS[method]
-    grouper = Grouper(chosen.make_memory(), chosen.threshold if threshold is None else threshold)
-    group_input(grouper, skip_fields, top)
+    chosen = GROUPING_METHODS[method]
+    grouper = LineGrouper(chosen.make_memory(), chosen.threshold if threshold is None else threshold)
+    group_arriving_lines(grouper, skip_fields, top)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description="Find the odd log line", formatter_class=ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--method", choices=get_args(MethodName), default="bits-graph", help="how lines are compared")
+    parser.add_argument(
+        "--method", choices=get_args(GroupingMethodName), default="bits-graph", help="how lines are compared"
+    )
     parser.add_argument("--threshold", type=float, help="largest distance within a group, instead of the method's own")
     parser.add_argument("--skip-fields", type=int, default=0, help="leading columns to ignore, like the date and host")
     parser.add_argument("--top", type=int, default=10, help="groups and lines to list at the end")

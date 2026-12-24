@@ -22,15 +22,15 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-// podOptions pick pods and how much of their logs to read, under the names that kubectl uses.
-type podOptions struct {
+// podLogOptions pick pods and how much of their logs to read, under the names that kubectl uses.
+type podLogOptions struct {
 	selector string
 	since    time.Duration
 	follow   bool
 }
 
-// connect opens a namespace of a cluster, by default the ones that the kubeconfig names.
-func connect(kubeContext, namespace string) (typed.PodInterface, error) {
+// connectToNamespace opens a namespace of a cluster, by default the ones that the kubeconfig names.
+func connectToNamespace(kubeContext, namespace string) (typed.PodInterface, error) {
 	overrides := clientcmd.ConfigOverrides{CurrentContext: kubeContext}
 	overrides.Context.Namespace = namespace
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -50,8 +50,10 @@ func connect(kubeContext, namespace string) (typed.PodInterface, error) {
 	return client.CoreV1().Pods(namespace), nil
 }
 
-// followPods lists the pods once, and starts sending the lines of all their containers.
-func followPods(ctx context.Context, pods typed.PodInterface, options podOptions, batches chan<- batch) error {
+// sendPodLines lists the pods once, and starts sending the lines of all their containers.
+func sendPodLines(
+	ctx context.Context, pods typed.PodInterface, options podLogOptions, batches chan<- lineBatch,
+) error {
 	found, err := pods.List(ctx, meta.ListOptions{LabelSelector: options.selector})
 	if err != nil {
 		return err
@@ -72,11 +74,11 @@ func followPods(ctx context.Context, pods typed.PodInterface, options podOptions
 			readers.Go(func() {
 				stream, err := pods.GetLogs(pod.Name, &settings).Stream(ctx)
 				if err == nil {
-					err = errors.Join(sendLines(pod.Name, stream, batches), stream.Close())
+					err = errors.Join(sendWholeLines(pod.Name, stream, batches), stream.Close())
 				}
 				// An interrupted stream also fails, which is no news
 				if err != nil && ctx.Err() == nil {
-					batches <- batch{err: fmt.Errorf("%s: %w", pod.Name, err)}
+					batches <- lineBatch{err: fmt.Errorf("%s: %w", pod.Name, err)}
 				}
 			})
 		}

@@ -32,20 +32,19 @@ from usearch import Arena, DenseIndex, DenseMetric, Executor, GPUVendor, Scalar,
 from usearch.keys import keys_to_integers
 
 
-TRAVERSALS = {"scan": Traversal.SCAN, "walk": Traversal.WALK}
+TRAVERSALS_BY_NAME = {"scan": Traversal.SCAN, "walk": Traversal.WALK}
 """Compare a query to every row, or follow the links of a graph past most of them."""
 
-VENDORS = {"cuda": GPUVendor.NVIDIA, "hip": GPUVendor.AMD, "metal": GPUVendor.APPLE}
+GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "hip": GPUVendor.AMD, "metal": GPUVendor.APPLE}
 """Prefixes of GPUs in `--devices`."""
 
-SHARD = "usearch-molecules/data/example/parquet/0000000000-0001000000"
-"""The first pair of molecular tables in the public example."""
+MOLECULE_TABLES_PATH = "usearch-molecules/data/example/parquet/0000000000-0001000000"
+"""First pair of tables in the public example, without their extensions."""
 
-NEIGHBORS = 10
-"""Number of other molecules to compare between the two views."""
+NEIGHBORS_PER_QUERY = 10
 
 
-class Library(NamedTuple):
+class MoleculeLibrary(NamedTuple):
     """The same row names a molecule, its fingerprint and its lowest-energy shape."""
 
     smiles: NDArray[np.object_]
@@ -53,11 +52,11 @@ class Library(NamedTuple):
     shapes: NDArray[np.float16]
 
 
-def load_library(count: int) -> tuple[Library, NDArray[np.intp], NDArray[np.float16]]:
+def load_molecules(count: int) -> tuple[MoleculeLibrary, NDArray[np.intp], NDArray[np.float16]]:
     """Pair molecules by key and sample queries whose second shape differs from their first."""
     bucket = fs.S3FileSystem(anonymous=True, region="us-west-2")
-    bonds = pq.ParquetFile(f"{SHARD}.parquet", filesystem=bucket)
-    poses = pq.ParquetFile(f"{SHARD}.3D.parquet", filesystem=bucket)
+    bonds = pq.ParquetFile(f"{MOLECULE_TABLES_PATH}.parquet", filesystem=bucket)
+    poses = pq.ParquetFile(f"{MOLECULE_TABLES_PATH}.3D.parquet", filesystem=bucket)
     molecules = bonds.read_row_group(0, columns=["key", "smiles", "ecfp4"])
     conformers = poses.read_row_group(0, columns=["key", "usrcat"])
     keys = molecules["key"].combine_chunks()
@@ -77,11 +76,11 @@ def load_library(count: int) -> tuple[Library, NDArray[np.intp], NDArray[np.floa
     eligible = np.flatnonzero(counts > 1)
     changed = np.any(shapes[eligible] != vectors[offsets[eligible] + 1], axis=1)
     queries = np.random.default_rng(0).choice(eligible[changed], count, replace=False)
-    library = Library(molecules["smiles"].to_numpy(), fingerprints, shapes)
+    library = MoleculeLibrary(molecules["smiles"].to_numpy(), fingerprints, shapes)
     return library, queries, vectors[offsets[queries] + 1]
 
 
-class View(NamedTuple):
+class MoleculeView(NamedTuple):
     """One way to compare molecules, with a row for each."""
 
     rows: NDArray[np.uint8] | NDArray[np.float16]
@@ -90,7 +89,7 @@ class View(NamedTuple):
     scalar: Scalar
 
 
-class Engine(NamedTuple):
+class DeviceSetup(NamedTuple):
     """What runs the searches, where indexes live to match, and how a query visits their rows."""
 
     executor: Executor
@@ -98,56 +97,59 @@ class Engine(NamedTuple):
     traversal: Traversal
 
 
-def open_engine(devices: str, traversal: str, threads: int) -> Engine:
+def open_devices(devices: str, traversal: str, threads: int) -> DeviceSetup:
     """Start CPU threads, or open GPUs of one vendor by names like `cuda:0,cuda:1`."""
     if devices == "cpu":
-        return Engine(Executor.for_ram(threads=threads), DenseIndex.init_ram, TRAVERSALS[traversal])
+        return DeviceSetup(Executor.for_ram(threads=threads), DenseIndex.init_ram, TRAVERSALS_BY_NAME[traversal])
     vendors, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
     ordinals = [int(number or 0) for number in numbers]
     executor = Executor.for_vram(devices=ordinals)
-    if {VENDORS.get(vendor) for vendor in vendors} != {Arena(executor).describe().vendor}:
+    if {GPU_VENDORS_BY_PREFIX.get(vendor) for vendor in vendors} != {Arena(executor).describe().vendor}:
         raise SystemExit(f"USearch wasn't built for {devices}")
     if "metal" in vendors and traversal == "scan":
         raise SystemExit("Metal can't scan yet, so add --traversal walk")
-    return Engine(executor, partial(DenseIndex.init_vram, devices=ordinals), TRAVERSALS[traversal])
+    return DeviceSetup(executor, partial(DenseIndex.init_vram, devices=ordinals), TRAVERSALS_BY_NAME[traversal])
 
 
-def find_neighbors(view: View, queries: NDArray[np.uint8] | NDArray[np.float16], engine: Engine) -> NDArray[np.intp]:
+def find_neighbors(
+    view: MoleculeView, queries: NDArray[np.uint8] | NDArray[np.float16], setup: DeviceSetup
+) -> NDArray[np.intp]:
     """Find one extra neighbor so removing the query still leaves a full list."""
     # A scan follows no links, so its index gets as few as possible
-    connectivity, expansion_factor = (32, 128) if engine.traversal == Traversal.WALK else (2, 1)
-    index = engine.make_index(view.dimensions, view.metric, view.scalar, connectivity=connectivity).on(engine.executor)
+    connectivity, expansion_factor = (32, 128) if setup.traversal == Traversal.WALK else (2, 1)
+    index = setup.make_index(view.dimensions, view.metric, view.scalar, connectivity=connectivity).on(setup.executor)
     keys = np.arange(len(view.rows), dtype=np.uint64)
     index.insert(keys, view.rows, dtype=view.scalar, expansion_factor=expansion_factor)
-    matches = index.search(queries, NEIGHBORS + 1, dtype=view.scalar, traversal=engine.traversal, expansion_factor=256)
-    if np.asarray(matches.counts).min() < NEIGHBORS + 1:
+    wanted = NEIGHBORS_PER_QUERY + 1
+    matches = index.search(queries, wanted, dtype=view.scalar, traversal=setup.traversal, expansion_factor=256)
+    if np.asarray(matches.counts).min() < wanted:
         raise ValueError("USearch returned too few neighbors")
     return keys_to_integers(matches.keys).astype(np.intp)
 
 
-def other_molecules(rows: NDArray[np.intp], queries: NDArray[np.intp]) -> NDArray[np.intp]:
+def drop_query_itself(rows: NDArray[np.intp], queries: NDArray[np.intp]) -> NDArray[np.intp]:
     """Exclude the same molecule even when its other shape ranks far down the list."""
-    places = np.argsort(rows == queries[:, None], axis=1, stable=True)[:, :NEIGHBORS]
+    places = np.argsort(rows == queries[:, None], axis=1, stable=True)[:, :NEIGHBORS_PER_QUERY]
     return np.take_along_axis(rows, places, axis=1)
 
 
-def print_recognized(size: int, queries: NDArray[np.intp], views: dict[str, NDArray[np.intp]]) -> None:
+def print_recognition_rates(size: int, queries: NDArray[np.intp], views: dict[str, NDArray[np.intp]]) -> None:
     """Count how often the second shape of a molecule leads back to its first one."""
     print(f"{'Same molecule':<18} {'First':>9} {'Top ten':>9}")
-    print(f"{'Random order':<18} {1 / size:9.3%} {NEIGHBORS / size:9.3%}")
+    print(f"{'Random order':<18} {1 / size:9.3%} {NEIGHBORS_PER_QUERY / size:9.3%}")
     for name, neighbors in views.items():
-        found = neighbors[:, :NEIGHBORS] == queries[:, None]
+        found = neighbors[:, :NEIGHBORS_PER_QUERY] == queries[:, None]
         print(f"{name:<18} {found[:, 0].mean():9.3%} {found.any(axis=1).mean():9.3%}")
 
 
-def print_overlap(size: int, bonds: NDArray[np.intp], poses: NDArray[np.intp]) -> None:
+def print_shared_neighbors(size: int, bonds: NDArray[np.intp], poses: NDArray[np.intp]) -> None:
     """Compare the lists of other molecules by bonds and by shape."""
     common = (bonds[:, :, None] == poses[:, None, :]).any(axis=2)
     print(f"\nOther neighbors shared by bonds and shape: {common.mean():.2%}")
-    print(f"Expected for independent random lists:    {NEIGHBORS / (size - 1):.3%}")
+    print(f"Expected for independent random lists:    {NEIGHBORS_PER_QUERY / (size - 1):.3%}")
 
 
-def print_closest(library: Library, row: int) -> None:
+def print_closest_molecules(library: MoleculeLibrary, row: int) -> None:
     """Compare a molecule to all others both ways, and show the closest by bonds and by shape."""
     distances, gaps = np.empty(len(library.smiles), dtype=np.float32), np.empty(len(library.smiles), dtype=np.float32)
     nk.jaccard(library.fingerprints[row], library.fingerprints, dtype="uint1", out=distances)
@@ -163,24 +165,24 @@ def print_closest(library: Library, row: int) -> None:
 def main(row: int, devices: str, traversal: str, threads: int) -> None:
     """Look up unseen conformers and explore a selected molecule in both representations."""
     print("Reading fingerprints and conformers from USearchMolecules on AWS...", flush=True)
-    library, queries, alternatives = load_library(1024)
+    library, queries, alternatives = load_molecules(1024)
     size = len(library.smiles)
     if not 0 <= row < size:
         raise SystemExit(f"Choose a row from 0 to {size - 1}")
     print(f"Looking for {len(queries):,} second conformers among {size:,} first conformers")
 
-    bonds = View(library.fingerprints, library.fingerprints.shape[1] * 8, DenseMetric.JACCARD, Scalar.U1X8)
-    shape = View(library.shapes, library.shapes.shape[1], DenseMetric.EUCLIDEAN, Scalar.F16)
+    bonds = MoleculeView(library.fingerprints, library.fingerprints.shape[1] * 8, DenseMetric.JACCARD, Scalar.U1X8)
+    shape = MoleculeView(library.shapes, library.shapes.shape[1], DenseMetric.EUCLIDEAN, Scalar.F16)
     outline = shape._replace(rows=np.ascontiguousarray(library.shapes[:, :12]), dimensions=12)
 
     # Idle threads would spin through the download, so they start after it
-    engine = open_engine(devices, traversal, threads)
-    by_outline = find_neighbors(outline, np.ascontiguousarray(alternatives[:, :12]), engine)
-    by_shape = find_neighbors(shape, alternatives, engine)
-    by_bonds = find_neighbors(bonds, library.fingerprints[queries], engine)
-    print_recognized(size, queries, {"Shape alone": by_outline, "Shape and types": by_shape})
-    print_overlap(size, other_molecules(by_bonds, queries), other_molecules(by_shape, queries))
-    print_closest(library, row)
+    setup = open_devices(devices, traversal, threads)
+    by_outline = find_neighbors(outline, np.ascontiguousarray(alternatives[:, :12]), setup)
+    by_shape = find_neighbors(shape, alternatives, setup)
+    by_bonds = find_neighbors(bonds, library.fingerprints[queries], setup)
+    print_recognition_rates(size, queries, {"Shape alone": by_outline, "Shape and types": by_shape})
+    print_shared_neighbors(size, drop_query_itself(by_bonds, queries), drop_query_itself(by_shape, queries))
+    print_closest_molecules(library, row)
 
 
 if __name__ == "__main__":
@@ -188,7 +190,7 @@ if __name__ == "__main__":
         description="Recognize a molecule when it changes shape", formatter_class=ArgumentDefaultsHelpFormatter
     )
     parser.add_argument("--row", type=int, default=0, help="molecule to explore in the first row group")
-    parser.add_argument("--traversal", choices=TRAVERSALS, default="scan", help="how to find neighbors")
+    parser.add_argument("--traversal", choices=TRAVERSALS_BY_NAME, default="scan", help="how to find neighbors")
     parser.add_argument("--devices", default="cpu", help="where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     main(**vars(parser.parse_args()))

@@ -36,15 +36,15 @@ import (
 )
 
 const (
-	// wordBits is enough for the few dozen words of a line to rarely share a bit.
-	wordBits = 1024
-	spaces   = " \t\r\n\f"
-	// separators end a word, and the punctuation around values also counts as words of its own.
-	separators = spaces + `=:,;()[]"`
+	// bitsPerLine is enough for the few dozen words of a line to rarely share a bit.
+	bitsPerLine     = 1024
+	spaceCharacters = " \t\r\n\f"
+	// wordSeparators end a word, and the punctuation around values also counts as words of its own.
+	wordSeparators = spaceCharacters + `=:,;()[]"`
 )
 
 // batch is some lines of a source, such as a file or a pod, or how the source ended.
-type batch struct {
+type lineBatch struct {
 	source string
 	number int // Of the first line
 	text   string
@@ -52,15 +52,15 @@ type batch struct {
 }
 
 // group is lines that say the same thing, shown by the first of them.
-type group struct {
+type lineGroup struct {
 	origin   string
 	text     string
 	distance float64
 	count    int
 }
 
-// sendLines passes on all whole lines of every read at once, until the source ends.
-func sendLines(source string, input io.Reader, batches chan<- batch) error {
+// sendWholeLines passes on all whole lines of every read at once, until the source ends.
+func sendWholeLines(source string, input io.Reader, batches chan<- lineBatch) error {
 	buffer := make([]byte, 64<<10)
 	text := ""
 	for number := 1; ; {
@@ -70,7 +70,7 @@ func sendLines(source string, input io.Reader, batches chan<- batch) error {
 		if err != nil {
 			whole = len(text)
 		}
-		batches <- batch{source: source, number: number, text: text[:whole]}
+		batches <- lineBatch{source: source, number: number, text: text[:whole]}
 		number += strings.Count(text[:whole], "\n")
 		text = text[whole:]
 		if err == io.EOF {
@@ -82,44 +82,44 @@ func sendLines(source string, input io.Reader, batches chan<- batch) error {
 	}
 }
 
-// sendFiles goes through files one after another, or the standard input if there are none.
-func sendFiles(paths []string, batches chan<- batch) {
+// sendFileLines goes through files one after another, or the standard input if there are none.
+func sendFileLines(paths []string, batches chan<- lineBatch) {
 	defer close(batches)
 	if len(paths) == 0 {
-		batches <- batch{err: sendLines("", os.Stdin, batches)}
+		batches <- lineBatch{err: sendWholeLines("", os.Stdin, batches)}
 	}
 	for _, path := range paths {
 		file, err := os.Open(path)
 		if err == nil {
-			err = errors.Join(sendLines(path, file, batches), file.Close())
+			err = errors.Join(sendWholeLines(path, file, batches), file.Close())
 		}
-		batches <- batch{err: err}
+		batches <- lineBatch{err: err}
 	}
 }
 
-// skipFields drops the leading columns of a line, like its date and host.
-func skipFields(text string, fields uint) string {
-	text = strings.Trim(text, spaces)
+// skipLeadingFields drops the leading columns of a line, like its date and host.
+func skipLeadingFields(text string, fields uint) string {
+	text = strings.Trim(text, spaceCharacters)
 	for range fields {
-		end := strings.IndexAny(text, spaces)
+		end := strings.IndexAny(text, spaceCharacters)
 		if end < 0 {
 			return ""
 		}
-		text = strings.TrimLeft(text[end:], spaces)
+		text = strings.TrimLeft(text[end:], spaceCharacters)
 	}
 	return text
 }
 
-// maskWords appends a text to a buffer with every word that holds a digit replaced by one byte.
-func maskWords(masked []byte, text string) []byte {
+// maskWordsWithDigits appends a text to a buffer, and replaces each of these words by one byte.
+func maskWordsWithDigits(masked []byte, text string) []byte {
 	for {
 		digit := sz.IndexAny(text, "0123456789")
 		if digit < 0 {
 			return append(masked, text...)
 		}
-		start := sz.LastIndexAny(text[:digit], separators) + 1
+		start := sz.LastIndexAny(text[:digit], wordSeparators) + 1
 		masked = append(append(masked, text[:start]...), '#')
-		length := sz.IndexAny(text[digit:], separators)
+		length := sz.IndexAny(text[digit:], wordSeparators)
 		if length < 0 {
 			return masked
 		}
@@ -127,37 +127,38 @@ func maskWords(masked []byte, text string) []byte {
 	}
 }
 
-// hashWords sets one bit per distinct word.
-func hashWords(text string) []byte {
-	bits := make([]byte, wordBits/8)
+// encodeWordsAsBits sets one bit per distinct word.
+func encodeWordsAsBits(text string) []byte {
+	bits := make([]byte, bitsPerLine/8)
 	for len(text) > 0 {
-		length := sz.IndexAny(text, separators)
+		length := sz.IndexAny(text, wordSeparators)
 		if length < 0 {
 			length = int64(len(text))
 		}
 		// Separators that aren't spaces are words of one byte
 		word := text[:max(length, 1)]
 		text = text[len(word):]
-		if !strings.Contains(spaces, word) {
-			bit := sz.Hash(word, 0) % wordBits
+		if !strings.Contains(spaceCharacters, word) {
+			bit := sz.Hash(word, 0) % bitsPerLine
 			bits[bit/8] |= 1 << (bit % 8)
 		}
 	}
 	return bits
 }
 
-// graphRow copies bits into the type by which USearch tells them from numbers of one byte.
-func graphRow(bits []byte) us.RowsView {
+// bitsForUSearch copies bits into the type by which USearch tells them from numbers of one byte.
+func bitsForUSearch(bits []byte) us.RowsView {
 	row := make([]us.U1x8Scalar, len(bits))
 	for position, eight := range bits {
 		row[position] = us.U1x8Scalar(eight)
 	}
-	return us.RowsOf(row, wordBits)
+	return us.RowsOf(row, bitsPerLine)
 }
 
-// searchGraph returns the group of the closest line and the distance to it, one if there is none.
-func searchGraph(index *us.DenseIndex, arena *us.Arena, bits []byte) (int, float64, error) {
-	matches, err := index.Search(graphRow(bits), 1, arena, nil)
+// findClosestByGraphWalk returns the group of the closest line and the distance to it, which is one
+// if there is none.
+func findClosestByGraphWalk(index *us.DenseIndex, arena *us.Arena, bits []byte) (int, float64, error) {
+	matches, err := index.Search(bitsForUSearch(bits), 1, arena, nil)
 	if err != nil {
 		return 0, 1, err
 	}
@@ -172,24 +173,24 @@ func searchGraph(index *us.DenseIndex, arena *us.Arena, bits []byte) (int, float
 	return int(number), distances[0], nil
 }
 
-// scanRows does the same with one call over the bits of all remembered lines.
-func scanRows(rows []byte, owners []int, bits []byte) (int, float64) {
+// findClosestByExactScan does the same with one call over the bits of all remembered lines.
+func findClosestByExactScan(rows []byte, owners []int, bits []byte) (int, float64) {
 	if len(owners) == 0 {
 		return 0, 1
 	}
 	distances := make([]float32, len(owners))
-	nk.JaccardsPackedU1(rows, nk.NewDotsPackedMatrixU1(bits, 1, wordBits), distances, len(owners))
+	nk.JaccardsPackedU1(rows, nk.NewDotsPackedMatrixU1(bits, 1, bitsPerLine), distances, len(owners))
 	smallest := slices.Min(distances)
 	return owners[slices.Index(distances, smallest)], float64(smallest)
 }
 
-// groupLines prints every line that opens a group as it arrives. A source that fails doesn't stop
-// the others, and its error is returned once they end.
-func groupLines(
-	batches <-chan batch, output io.Writer, exact bool, threshold float64, fields uint,
-) (found []group, err error) {
+// groupArrivingLines prints every line that opens a group. A source that fails doesn't stop the
+// others, and its error is returned once they end.
+func groupArrivingLines(
+	batches <-chan lineBatch, output io.Writer, exact bool, threshold float64, fields uint,
+) (found []lineGroup, err error) {
 	index, err := us.DenseInitRam(us.DenseOptions{
-		Dimensions:   wordBits,
+		Dimensions:   bitsPerLine,
 		Metric:       us.DenseMetricJaccard,
 		Quantization: us.ScalarU1x8,
 	}, nil)
@@ -216,24 +217,24 @@ func groupLines(
 			if !utf8.ValidString(text) {
 				text = string([]rune(text))
 			}
-			text = skipFields(text, fields)
+			text = skipLeadingFields(text, fields)
 			if text == "" {
 				continue
 			}
-			masked = maskWords(masked[:0], text)
+			masked = maskWordsWithDigits(masked[:0], text)
 			if group, isSeen := groups[string(masked)]; isSeen {
 				found[group].count++
 				continue
 			}
 
 			unseen := string(masked)
-			bits := hashWords(unseen)
+			bits := encodeWordsAsBits(unseen)
 			var owner int
 			var distance float64
 			if exact {
-				owner, distance = scanRows(rows, owners, bits)
+				owner, distance = findClosestByExactScan(rows, owners, bits)
 			} else {
-				owner, distance, err = searchGraph(index, arena, bits)
+				owner, distance, err = findClosestByGraphWalk(index, arena, bits)
 			}
 			if err != nil {
 				return found, err
@@ -241,7 +242,7 @@ func groupLines(
 			if distance > threshold {
 				owner = len(found)
 				origin := strings.TrimSpace(fmt.Sprintf("%s line %d", batch.source, number))
-				found = append(found, group{origin: origin, text: strings.Clone(text), distance: distance})
+				found = append(found, lineGroup{origin: origin, text: strings.Clone(text), distance: distance})
 				_, err = fmt.Fprintf(output, "%s is new, %.0f%% unlike the closest one before: %s\n", origin, distance*100, text)
 				if err != nil {
 					return found, err
@@ -255,7 +256,7 @@ func groupLines(
 				rows = append(rows, bits...)
 				owners = append(owners, owner)
 			default:
-				err = index.Insert([]us.Key{us.KeyFromUint64(uint64(owner))}, graphRow(bits), nil)
+				err = index.Insert([]us.Key{us.KeyFromUint64(uint64(owner))}, bitsForUSearch(bits), nil)
 			}
 			if err != nil {
 				return found, err
@@ -265,13 +266,14 @@ func groupLines(
 	return found, failures
 }
 
-// printGroups lists the most frequent groups, then the lines that never repeated, strangest first.
-func printGroups(output io.Writer, found []group, top uint) error {
+// printGroupSummary lists the most frequent groups, then the lines that never repeated, strangest
+// first.
+func printGroupSummary(output io.Writer, found []lineGroup, top uint) error {
 	// Of lines equally strange, the latest one comes first
-	lonely := slices.DeleteFunc(slices.Clone(found), func(group group) bool { return group.count > 1 })
+	lonely := slices.DeleteFunc(slices.Clone(found), func(group lineGroup) bool { return group.count > 1 })
 	slices.Reverse(lonely)
-	slices.SortStableFunc(lonely, func(first, second group) int { return cmp.Compare(second.distance, first.distance) })
-	slices.SortStableFunc(found, func(first, second group) int { return cmp.Compare(second.count, first.count) })
+	slices.SortStableFunc(lonely, func(left, right lineGroup) int { return cmp.Compare(right.distance, left.distance) })
+	slices.SortStableFunc(found, func(left, right lineGroup) int { return cmp.Compare(right.count, left.count) })
 	var text bytes.Buffer
 	fmt.Fprintf(&text, "\nMost frequent of %d groups:\n", len(found))
 	for _, group := range found[:min(top, uint(len(found)))] {
@@ -285,12 +287,12 @@ func printGroups(output io.Writer, found []group, top uint) error {
 	return err
 }
 
-func run() error {
+func groupLogsFromFlags() error {
 	exact := flag.Bool("exact", false, "compare to all remembered lines with NumKong, not through the USearch graph")
 	threshold := flag.Float64("threshold", 0.21, "largest distance within a group")
 	fields := flag.Uint("skip-fields", 0, "leading columns to ignore, like the date and host")
 	top := flag.Uint("top", 10, "groups and lines to list at the end")
-	var options podOptions
+	var options podLogOptions
 	flag.StringVar(&options.selector, "selector", "", "read the logs of all pods with these labels, like app=web")
 	flag.StringVar(&options.selector, "l", "", "short for --selector")
 	var kubeContext, namespace string
@@ -304,28 +306,28 @@ func run() error {
 		return errors.New("pick either a selector of pods or files")
 	}
 
-	batches := make(chan batch)
+	batches := make(chan lineBatch)
 	if options.selector == "" {
-		go sendFiles(flag.Args(), batches)
+		go sendFileLines(flag.Args(), batches)
 	} else {
-		pods, err := connect(kubeContext, namespace)
+		pods, err := connectToNamespace(kubeContext, namespace)
 		if err != nil {
 			return err
 		}
 		// An interrupt ends the reading, not the program, so that the summary is still printed
 		interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
-		if err := followPods(interrupted, pods, options, batches); err != nil {
+		if err := sendPodLines(interrupted, pods, options, batches); err != nil {
 			return err
 		}
 	}
-	found, err := groupLines(batches, os.Stdout, *exact, *threshold, *fields)
-	return errors.Join(err, printGroups(os.Stdout, found, *top))
+	found, err := groupArrivingLines(batches, os.Stdout, *exact, *threshold, *fields)
+	return errors.Join(err, printGroupSummary(os.Stdout, found, *top))
 }
 
 func main() {
 	log.SetFlags(0)
-	if err := run(); err != nil {
+	if err := groupLogsFromFlags(); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -24,8 +24,8 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-// serve answers for a namespace with some pods, whose logs the handler writes.
-func serve(t *testing.T, logs http.HandlerFunc, names ...string) typed.PodInterface {
+// servePodLogs answers for a namespace with some pods, whose logs the handler writes.
+func servePodLogs(t *testing.T, logs http.HandlerFunc, names ...string) typed.PodInterface {
 	t.Helper()
 	pods := core.PodList{TypeMeta: meta.TypeMeta{Kind: "PodList", APIVersion: "v1"}}
 	for _, name := range names {
@@ -54,16 +54,16 @@ func serve(t *testing.T, logs http.HandlerFunc, names ...string) typed.PodInterf
 	return client.CoreV1().Pods("shop")
 }
 
-func groupPods(
-	ctx context.Context, t *testing.T, pods typed.PodInterface, options podOptions,
-) (string, []group, error) {
+func groupPodLines(
+	ctx context.Context, t *testing.T, pods typed.PodInterface, options podLogOptions,
+) (string, []lineGroup, error) {
 	t.Helper()
-	batches := make(chan batch)
-	if err := followPods(ctx, pods, options, batches); err != nil {
+	batches := make(chan lineBatch)
+	if err := sendPodLines(ctx, pods, options, batches); err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	found, err := groupLines(batches, &output, false, 0.21, 0)
+	found, err := groupArrivingLines(batches, &output, false, 0.21, 0)
 	return output.String(), found, err
 }
 
@@ -84,9 +84,9 @@ func TestReplicasShareGroups(t *testing.T) {
 			}
 		}
 	}
-	pods := serve(t, logs, "web-1", "web-2", "web-3")
-	options := podOptions{selector: "app=web", since: 5 * time.Minute}
-	output, groups, err := groupPods(t.Context(), t, pods, options)
+	pods := servePodLogs(t, logs, "web-1", "web-2", "web-3")
+	options := podLogOptions{selector: "app=web", since: 5 * time.Minute}
+	output, groups, err := groupPodLines(t.Context(), t, pods, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,8 +108,8 @@ func TestFailedPodLeavesOthers(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	pods := serve(t, logs, "web-1", "web-2")
-	_, groups, err := groupPods(t.Context(), t, pods, podOptions{selector: "app=web"})
+	pods := servePodLogs(t, logs, "web-1", "web-2")
+	_, groups, err := groupPodLines(t.Context(), t, pods, podLogOptions{selector: "app=web"})
 	if err == nil || !strings.Contains(err.Error(), "web-1") {
 		t.Errorf("the error is %v", err)
 	}
@@ -131,8 +131,8 @@ func TestInterruptKeepsGroups(t *testing.T) {
 		time.AfterFunc(100*time.Millisecond, cancel)
 		<-request.Context().Done()
 	}
-	pods := serve(t, logs, "web-1")
-	_, groups, err := groupPods(ctx, t, pods, podOptions{selector: "app=web", follow: true})
+	pods := servePodLogs(t, logs, "web-1")
+	_, groups, err := groupPodLines(ctx, t, pods, podLogOptions{selector: "app=web", follow: true})
 	if err != nil || len(groups) != 1 {
 		t.Errorf("the groups are %+v, and the error is %v", groups, err)
 	}
