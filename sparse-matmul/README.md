@@ -145,17 +145,17 @@ usearch_dense_multiply(&(usearch_dense_multiply_t) {.index = index,
 ```
 
 Fortran makes the same calls through `usearch.f90`, a module that describes the C interface of USearch.
-Both programs take the same arguments, share their files, and are equally fast and accurate.
+Both programs share their files, and are equally accurate.
 
 These are the same 10 million images, for different numbers of texts:
 
 | Rows of `A` | MKL, time | Graph, time | MKL, read | Graph, read | Graph, median error | Graph, worst 10% |
 | ----------: | --------: | ----------: | --------: | ----------: | ------------------: | ---------------: |
-|           1 |    0.59 s |      0.31 s |    4.0 GB |      0.2 GB |              3.7e-3 |                … |
-|          10 |    0.60 s |      1.26 s |    4.0 GB |      0.4 GB |              3.1e-2 |           2.8e-1 |
-|          30 |    0.60 s |      1.72 s |    4.0 GB |      0.6 GB |              1.4e-2 |           2.3e-1 |
-|         100 |    0.84 s |      5.17 s |    4.0 GB |      1.5 GB |              2.5e-2 |           2.5e-1 |
-|       1,000 |    6.65 s |     46.29 s |    4.0 GB |     13.0 GB |              2.6e-2 |           2.6e-1 |
+|           1 |    0.59 s |      0.32 s |    4.0 GB |      0.2 GB |              3.0e-3 |                … |
+|          10 |    0.60 s |      1.29 s |    4.0 GB |      0.4 GB |              5.4e-2 |           2.8e-1 |
+|          30 |    0.60 s |      1.70 s |    4.0 GB |      0.6 GB |              1.1e-2 |           1.8e-1 |
+|         100 |    0.84 s |      4.23 s |    4.0 GB |      1.5 GB |              2.1e-2 |           2.1e-1 |
+|       1,000 |    6.65 s |     39.00 s |    4.0 GB |     13.0 GB |              2.7e-2 |           2.6e-1 |
 
 > Intel Core i9-13950HX with a Crucial T710, 20 threads, `f16` inputs, walks of 256, and a sharpness of 100.
 > Medians of three rounds, starting with nothing cached, and errors relative to MKL.
@@ -174,7 +174,7 @@ The graph also has to be linked first, and only then does it need little memory:
 | Step                          |  Time |  Memory | Written to the SSD |
 | :---------------------------- | ----: | ------: | -----------------: |
 | Linking `B`                   | 225 s | 12.8 GB |             5.4 GB |
-| Multiplying 1,000 rows of `A` |  46 s |  0.4 GB |                  … |
+| Multiplying 1,000 rows of `A` |  39 s |  0.4 GB |                  … |
 
 > The same PC, with all 10 million rows in one graph.
 
@@ -263,11 +263,35 @@ build/matmul
 
 Use `--left` and `--right` to multiply your own files in the same format, and `--threads` to leave some cores free.
 
+## Threads for Averages
+
+Once the walks are done, threads read the rows of `B` and average them.
+The C99 program starts them with [ForkUnion v4](https://github.com/ashvardanian/ForkUnion), and the Fortran one with OpenMP, so you can compare both side by side:
+
+```c
+// OpenMP: the compiler turns a loop into threads
+#pragma omp parallel for schedule(dynamic)
+for (size_t row = 0; row < rows; ++row) average_row(&averaging, row);
+
+// ForkUnion: a library calls a function from its threads
+fu_pool_for_n_dynamic(pool, rows, average_rows, &averaging);
+```
+
+Before that, both put the threads of USearch to sleep, as they would otherwise spin until its next call:
+
+| Threads of the loop       | Time | CPU time |
+| :------------------------ | ---: | -------: |
+| OpenMP, USearch spinning  | 38 s |    952 s |
+| OpenMP, USearch asleep    | 32 s |    190 s |
+| ForkUnion, USearch asleep | 31 s |    189 s |
+
+> The C99 program with either library, averaging for 1,000 rows of `A` on the same PC with 20 threads.
+
 ## Running on SSDs
 
-You need the same tools as for C++, and OpenMP for both languages.
-Fortran is optional, and was tested with GFortran 16.2 and Flang 23.1.
-CMake skips the programs your compilers can't build, and says so.
+You need the same tools as for C++.
+Fortran is optional, needs OpenMP, and was tested with GFortran 16.2 and Flang 23.1.
+CMake skips its program if either is missing, and says so.
 Both run on Linux and macOS, though only small matrices were tried on macOS, and Windows is untested.
 
 Both read `f16` or `bf16`, so convert the images and texts that you downloaded for Python, with `uv run --no-project --with numpy python`:
@@ -290,8 +314,8 @@ build/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
 build/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
 ```
 
-For Fortran, replace `matmul_c99` with `matmul_fortran`.
-The compiler of macOS comes without OpenMP, so install it with `brew install libomp`, and add `-D OpenMP_ROOT=$(brew --prefix libomp)` to the first command.
-GFortran comes with `brew install gcc`.
+Add a number of threads as the last argument to leave some cores free.
+For Fortran, replace `matmul_c99` with `matmul_fortran`, and set `OMP_NUM_THREADS` instead.
+On macOS, GFortran comes with `brew install gcc`.
 
 Read more in the article on [abusing vector search](https://ashvardanian.com/posts/abusing-vector-search/), or about the engine at https://www.unum.cloud/engines/usearch.

@@ -8,6 +8,7 @@ module usearch
     integer(c_int), parameter :: usearch_status_success_k = 0
     integer(c_int), parameter :: usearch_scalar_f32_k = 2, usearch_scalar_bf16_k = 3, usearch_scalar_f16_k = 4
     integer(c_int), parameter :: usearch_dense_metric_inner_k = 1
+    integer(c_int), parameter :: usearch_mood_parked_k = 0
 
     !> Sixteen bytes aligned to one, so it can't be declared as two 64-bit integers.
     type, bind(C) :: usearch_key_t
@@ -82,6 +83,12 @@ module usearch
         integer(c_size_t) :: threads = 0
         integer(c_int) :: nvme_class = 0
         integer(c_size_t) :: scratch_limit = 0
+    end type
+
+    type, bind(C) :: usearch_executor_drain_t
+        type(c_ptr) :: executor = c_null_ptr
+        type(c_ptr) :: outcome = c_null_ptr
+        integer(c_int) :: mood = usearch_mood_parked_k
     end type
 
     type, bind(C) :: usearch_arena_init_t
@@ -185,6 +192,10 @@ module usearch
         subroutine usearch_executor_for_nvme(arguments) bind(C)
             import :: usearch_executor_for_nvme_t
             type(usearch_executor_for_nvme_t) :: arguments
+        end subroutine
+        subroutine usearch_executor_drain(arguments) bind(C)
+            import :: usearch_executor_drain_t
+            type(usearch_executor_drain_t) :: arguments
         end subroutine
         subroutine usearch_executor_free(executor) bind(C)
             import :: c_ptr

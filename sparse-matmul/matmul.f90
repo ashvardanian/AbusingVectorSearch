@@ -257,6 +257,10 @@ contains
         call c_f_pointer(c%scores, products, [offsets(rows + 1)])
         multiplied = omp_get_wtime()
 
+        ! The threads of USearch would spin until its next call, while the averages need the cores
+        call usearch_executor_drain(usearch_executor_drain_t(executor, c_loc(outcome), usearch_mood_parked_k))
+        call check(outcome)
+
         ! Without an executor every thread reads rows on its own, so the SSD serves many at once
         allocate (averages(columns, rows))
         rows_read = 0

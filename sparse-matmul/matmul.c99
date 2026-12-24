@@ -5,12 +5,13 @@
  *  @brief Computes softmax(s * A @ B.T) @ B for a matrix B on an SSD, reading only the rows that matter.
  *
  *  C = A @ B.T is far larger than A and B, but few of its entries matter to the softmax. USearch
- *  walks a graph on the SSD towards the largest ones, and returns C as a sparse matrix.
+ *  walks a graph on the SSD towards the largest ones, and returns C as a sparse matrix. ForkUnion
+ *  spreads the averages over threads.
  *
  *  - @c build links the rows of B into graphs, one after another, each small enough for memory.
  *  - @c multiply finds the large entries of C, and averages the rows of B they belong to.
  *
- *  Both use as many threads as OpenMP allows, so set @c OMP_NUM_THREADS to leave some cores free.
+ *  Both use all cores, unless the last argument is a number of threads.
  *
  *  Matrices start with two 32-bit counts, of rows and columns, and hold @c f16 or @c bf16 numbers.
  *  The result has the same layout and holds @c f32 numbers.
@@ -26,9 +27,9 @@
 #include <stdio.h>  // `fopen`, `fread`, `fwrite`, `printf`, `snprintf`, `stderr`
 #include <stdlib.h> // `calloc`, `free`, `exit`, `strtoull`, `EXIT_SUCCESS`, `EXIT_FAILURE`
 #include <string.h> // `memcpy`, `strcmp`, `strlen`, `strrchr`
+#include <time.h>   // `difftime`, `time`
 
-#include <omp.h> // `omp_get_max_threads`, `omp_get_wtime`
-
+#include <forkunion/forkunion.h> // `fu_pool_t`, `fu_topology_t`, `fu_pool_for_n_dynamic`
 #include <usearch/dense_index.h> // `usearch_dense_insert`, `usearch_dense_multiply`, `usearch_dense_get`
 
 /** Rows of B linked into one graph, which takes 12.8 GB of memory for 200 columns. */
@@ -58,6 +59,10 @@ static void check(usearch_outcome_t const* outcome) {
     if (outcome->status != usearch_status_success_k) fail(outcome->message);
 }
 
+static void check_threads(fu_status_t status) {
+    if (status != fu_success_k) fail(fu_status_to_string(status));
+}
+
 static void* allocate_zeros(size_t count, size_t bytes) {
     void* const memory = calloc(count, bytes);
     if (!memory) fail("Out of memory");
@@ -68,11 +73,20 @@ static usearch_bytes_view_t view_text(char const* text) {
     return (usearch_bytes_view_t) {(uint8_t const*)text, strlen(text)};
 }
 
-static size_t parse_rows(char const* text) {
+static size_t parse_count(char const* text) {
     char* end;
-    unsigned long long const rows = strtoull(text, &end, 10);
-    if (!rows || *end || rows > UINT32_MAX) fail("The number of rows must be a positive number");
-    return (size_t)rows;
+    unsigned long long const count = strtoull(text, &end, 10);
+    if (!count || *end || count > UINT32_MAX) fail("Rows and threads must be positive numbers");
+    return (size_t)count;
+}
+
+static size_t count_cores(void) {
+    size_t cores;
+    fu_topology_t topology;
+    check_threads(fu_topology_new(&topology));
+    check_threads(fu_logical_cores_count(topology, &cores));
+    fu_topology_delete(topology);
+    return cores;
 }
 
 static usearch_scalar_t parse_scalar(char const* name) {
@@ -143,14 +157,14 @@ static long long count_file_bytes(char const* path) {
     return bytes;
 }
 
-static void build(char const* matrix_path, size_t rows, usearch_scalar_t scalar, char const* index_path) {
+static void build(char const* matrix_path, size_t rows, usearch_scalar_t scalar, char const* index_path,
+                  size_t threads) {
     size_t columns;
     FILE* const matrix = open_matrix(matrix_path, rows, &columns);
     usearch_outcome_t outcome = {0};
     usearch_executor_t executor = NULL;
-    usearch_executor_for_ram(&(usearch_executor_for_ram_t) {.executor = &executor,
-                                                            .outcome = &outcome,
-                                                            .threads = (size_t)omp_get_max_threads()});
+    usearch_executor_for_ram(
+        &(usearch_executor_for_ram_t) {.executor = &executor, .outcome = &outcome, .threads = threads});
     check(&outcome);
 
     // The manifest names the files of all parts, relative to its own folder
@@ -160,7 +174,7 @@ static void build(char const* matrix_path, size_t rows, usearch_scalar_t scalar,
     char* const part_path = allocate_zeros(path_capacity, 1);
     char const* const last_slash = strrchr(index_path, '/');
     size_t const folder_length = last_slash ? (size_t)(last_slash - index_path) + 1 : 0;
-    double const started = omp_get_wtime();
+    time_t const started = time(NULL);
     fprintf(manifest, "{\"files\":[");
     for (size_t first_row = 0, count; first_row != rows; first_row += count) {
         count = rows - first_row < rows_per_part_k ? rows - first_row : rows_per_part_k;
@@ -168,7 +182,7 @@ static void build(char const* matrix_path, size_t rows, usearch_scalar_t scalar,
         build_part(matrix, first_row, count, columns, scalar, executor, part_path);
         fprintf(manifest, "%s{\"path\":\"%s\",\"bytes\":%lld,\"nodes\":%zu}", first_row ? "," : "",
                 part_path + folder_length, count_file_bytes(part_path), count);
-        printf("Linked %zu of %zu rows after %.0f s\n", first_row + count, rows, omp_get_wtime() - started);
+        printf("Linked %zu of %zu rows after %.0f s\n", first_row + count, rows, difftime(time(NULL), started));
         fflush(stdout);
     }
     fprintf(manifest, "]}");
@@ -178,36 +192,85 @@ static void build(char const* matrix_path, size_t rows, usearch_scalar_t scalar,
     usearch_executor_free(executor);
 }
 
-/** Averages the rows of B by the softmax of one row of C, and returns how many rows it read. */
-static size_t average_rows(usearch_dense_index_t index, usearch_arena_t arena, usearch_key_t const* keys,
-                           double const* products, size_t entries, float* average, size_t columns) {
+/** What all threads share. Each writes the results of its own rows of A, once per row. */
+typedef struct averaging_t {
+    usearch_dense_index_t index;
+    usearch_matches_tape_view_t c;
+    size_t columns;
+
+    /** One for every thread. */
+    usearch_arena_t* arenas;
+
+    /** One row of @c columns numbers for every row of A. */
+    float* averages;
+
+    /** Counts of rows of B, one for every row of A. */
+    size_t* rows_read;
+
+    /** One for every row of A, checked after all threads finish. */
+    usearch_outcome_t* outcomes;
+} averaging_t;
+
+/** Averages the rows of B by the softmax of one row of C. */
+static void average_rows(fu_lambda_context_t context, size_t row, size_t thread, size_t compute_domain) {
+    averaging_t const* const averaging = context;
+    usearch_key_t const* const keys = averaging->c.keys + averaging->c.offsets[row];
+    double const* const products = averaging->c.scores + averaging->c.offsets[row];
+    size_t const entries = averaging->c.offsets[row + 1] - averaging->c.offsets[row];
+    size_t const columns = averaging->columns;
+    (void)compute_domain;
+
     double largest = -HUGE_VAL, total = 0;
     size_t rows_read = 0;
     double* const sums = allocate_zeros(columns, sizeof(double));
+    usearch_outcome_t outcome = {0};
     for (size_t entry = 0; entry != entries; ++entry) largest = fmax(largest, products[entry]);
     for (size_t entry = 0; entry != entries; ++entry) {
         double const weight = exp(softmax_sharpness_k * (products[entry] - largest));
         if (weight < min_relative_weight_k) continue;
-        usearch_outcome_t outcome = {0};
-        usearch_rows_view_t row = {0};
-        usearch_dense_get(&(usearch_dense_get_t) {.index = index,
+        usearch_rows_view_t view = {0};
+        // Without an executor every thread reads rows on its own, so the SSD serves many at once
+        usearch_dense_get(&(usearch_dense_get_t) {.index = averaging->index,
                                                   .outcome = &outcome,
                                                   .key = keys[entry],
-                                                  .vectors = &row,
-                                                  .arena = arena,
+                                                  .vectors = &view,
+                                                  .arena = averaging->arenas[thread],
                                                   .outputs_scalar = usearch_scalar_f32_k});
-        check(&outcome);
-        float const* const values = row.data;
+        if (outcome.status != usearch_status_success_k) break;
+        float const* const values = view.data;
         for (size_t column = 0; column != columns; ++column) sums[column] += weight * values[column];
         total += weight, ++rows_read;
     }
-    for (size_t column = 0; column != columns; ++column) average[column] = (float)(sums[column] / total);
+    for (size_t column = 0; column != columns; ++column)
+        averaging->averages[row * columns + column] = (float)(sums[column] / total);
     free(sums);
-    return rows_read;
+    averaging->rows_read[row] = rows_read;
+    averaging->outcomes[row] = outcome;
+}
+
+/** Runs @c average_rows for every row of A, on threads that only live as long as this call. */
+static void average_on_threads(averaging_t* averaging, size_t rows, size_t threads) {
+    fu_topology_t topology;
+    fu_pool_t pool;
+    usearch_outcome_t outcome = {0};
+    averaging->arenas = allocate_zeros(threads, sizeof(usearch_arena_t));
+    for (size_t thread = 0; thread != threads; ++thread) {
+        usearch_arena_init(&(usearch_arena_init_t) {.arena = &averaging->arenas[thread], .outcome = &outcome});
+        check(&outcome);
+    }
+    check_threads(fu_topology_new(&topology));
+    check_threads(fu_pool_new("averages", fu_capabilities_all_k, &pool));
+    check_threads(fu_pool_spawn(topology, pool, threads, fu_caller_inclusive_k));
+    check_threads(fu_pool_for_n_dynamic(pool, rows, average_rows, averaging));
+    fu_pool_delete(pool);
+    fu_topology_delete(topology);
+    for (size_t row = 0; row != rows; ++row) check(&averaging->outcomes[row]);
+    for (size_t thread = 0; thread != threads; ++thread) usearch_arena_free(averaging->arenas[thread]);
+    free(averaging->arenas);
 }
 
 static void multiply(char const* matrix_path, size_t rows, usearch_scalar_t scalar, char const* index_path,
-                     char const* result_path) {
+                     char const* result_path, size_t threads) {
     size_t columns;
     FILE* const matrix = open_matrix(matrix_path, rows, &columns);
     uint16_t* const values = allocate_zeros(rows * columns, sizeof(uint16_t));
@@ -218,11 +281,9 @@ static void multiply(char const* matrix_path, size_t rows, usearch_scalar_t scal
     usearch_executor_t executor = NULL;
     usearch_dense_index_t index = NULL;
     usearch_arena_t arena = NULL;
-    usearch_executor_for_nvme(&(usearch_executor_for_nvme_t) {.executor = &executor,
-                                                              .outcome = &outcome,
-                                                              .threads = (size_t)omp_get_max_threads()});
+    usearch_executor_for_nvme(
+        &(usearch_executor_for_nvme_t) {.executor = &executor, .outcome = &outcome, .threads = threads});
     check(&outcome);
-    double const started = omp_get_wtime();
     usearch_dense_view_nvme(&(usearch_dense_view_nvme_t) {.index = &index,
                                                           .executor = executor,
                                                           .outcome = &outcome,
@@ -232,7 +293,6 @@ static void multiply(char const* matrix_path, size_t rows, usearch_scalar_t scal
     usearch_arena_init(&(usearch_arena_init_t) {.arena = &arena, .executor = executor, .outcome = &outcome});
     check(&outcome);
 
-    double const opened = omp_get_wtime();
     usearch_matches_tape_view_t c = {0};
     usearch_dense_multiply(&(usearch_dense_multiply_t) {.index = index,
                                                         .executor = executor,
@@ -243,49 +303,43 @@ static void multiply(char const* matrix_path, size_t rows, usearch_scalar_t scal
                                                         .arena = arena,
                                                         .expansion_factor = graph_expansion_k});
     check(&outcome);
-    double const multiplied = omp_get_wtime();
+    // The threads of USearch would spin until its next call, while the averages need the cores
+    usearch_executor_drain(
+        &(usearch_executor_drain_t) {.executor = executor, .outcome = &outcome, .mood = usearch_mood_parked_k});
+    check(&outcome);
 
-    // Without an executor every thread reads rows on its own, so the SSD serves many at once
-    float* const averages = allocate_zeros(rows * columns, sizeof(float));
+    averaging_t averaging = {.index = index,
+                             .c = c,
+                             .columns = columns,
+                             .averages = allocate_zeros(rows * columns, sizeof(float)),
+                             .rows_read = allocate_zeros(rows, sizeof(size_t)),
+                             .outcomes = allocate_zeros(rows, sizeof(usearch_outcome_t))};
+    average_on_threads(&averaging, rows, threads);
     size_t rows_read = 0;
-#pragma omp parallel reduction(+ : rows_read)
-    {
-        usearch_outcome_t thread_outcome = {0};
-        usearch_arena_t thread_arena = NULL;
-        usearch_arena_init(&(usearch_arena_init_t) {.arena = &thread_arena, .outcome = &thread_outcome});
-        check(&thread_outcome);
-#pragma omp for schedule(dynamic)
-        for (size_t row = 0; row < rows; ++row)
-            rows_read += average_rows(index, thread_arena, c.keys + c.offsets[row], c.scores + c.offsets[row],
-                                      c.offsets[row + 1] - c.offsets[row], averages + row * columns, columns);
-        usearch_arena_free(thread_arena);
-    }
-    double const averaged = omp_get_wtime();
-
-    printf("Opened B in %.0f ms\n", (opened - started) * 1000);
-    printf("Found %.0f entries of C per row of A, at %.0f rows/s\n", (double)c.offsets[rows] / (double)rows,
-           (double)rows / (multiplied - opened));
-    printf("Averaged %.0f rows of B per row of A, at %.0f rows/s\n", (double)rows_read / (double)rows,
-           (double)rows / (averaged - multiplied));
+    for (size_t row = 0; row != rows; ++row) rows_read += averaging.rows_read[row];
+    printf("Found %.0f entries of C per row of A\n", (double)c.offsets[rows] / (double)rows);
+    printf("Averaged %.0f rows of B per row of A\n", (double)rows_read / (double)rows);
 
     uint32_t const shape[2] = {(uint32_t)rows, (uint32_t)columns};
     FILE* const result = fopen(result_path, "wb");
     if (!result || fwrite(shape, sizeof(shape), 1, result) != 1 ||
-        fwrite(averages, columns * sizeof(float), rows, result) != rows || fclose(result))
+        fwrite(averaging.averages, columns * sizeof(float), rows, result) != rows || fclose(result))
         fail("Can't write the result");
-    free(averages), free(values);
+    free(averaging.averages), free(averaging.rows_read), free(averaging.outcomes), free(values);
     usearch_arena_free(arena);
     usearch_dense_free(index);
     usearch_executor_free(executor);
 }
 
 int main(int count, char** arguments) {
-    if (count == 6 && !strcmp(arguments[1], "build"))
-        build(arguments[2], parse_rows(arguments[3]), parse_scalar(arguments[4]), arguments[5]);
-    else if (count == 7 && !strcmp(arguments[1], "multiply"))
-        multiply(arguments[2], parse_rows(arguments[3]), parse_scalar(arguments[4]), arguments[5], arguments[6]);
+    if ((count == 6 || count == 7) && !strcmp(arguments[1], "build"))
+        build(arguments[2], parse_count(arguments[3]), parse_scalar(arguments[4]), arguments[5],
+              count == 7 ? parse_count(arguments[6]) : count_cores());
+    else if ((count == 7 || count == 8) && !strcmp(arguments[1], "multiply"))
+        multiply(arguments[2], parse_count(arguments[3]), parse_scalar(arguments[4]), arguments[5], arguments[6],
+                 count == 8 ? parse_count(arguments[7]) : count_cores());
     else
-        fail("Usage: matmul_c99 build <B> <rows> <f16|bf16> <index>\n"
-             "       matmul_c99 multiply <A> <rows> <f16|bf16> <index> <result>");
+        fail("Usage: matmul_c99 build <B> <rows> <f16|bf16> <index> [threads]\n"
+             "       matmul_c99 multiply <A> <rows> <f16|bf16> <index> <result> [threads]");
     return EXIT_SUCCESS;
 }
