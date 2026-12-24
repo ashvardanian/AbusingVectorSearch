@@ -1,8 +1,8 @@
 !> The part of USearch's C interface that external-memory products need.
 !> Every component has a default, so a constructor names only the arguments it sets, like C's designators.
 module usearch
-    use, intrinsic :: iso_c_binding
-    implicit none
+    use, intrinsic :: iso_c_binding, only: c_funptr, c_int, c_int8_t, c_null_funptr, c_null_ptr, c_ptr, c_size_t
+    implicit none (type, external)
     public
 
     integer(c_int), parameter :: usearch_status_success_k = 0
@@ -230,5 +230,10 @@ module usearch
             import :: c_ptr
             type(c_ptr), value :: index
         end subroutine
+        !> From the C standard library, for the length of messages.
+        integer(c_size_t) function strlen(text) bind(C)
+            import :: c_ptr, c_size_t
+            type(c_ptr), value :: text
+        end function
     end interface
-end module
+end module usearch
