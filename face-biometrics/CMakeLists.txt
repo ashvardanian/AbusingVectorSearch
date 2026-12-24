@@ -31,12 +31,21 @@ FetchContent_Declare(
     SYSTEM
 )
 FetchContent_MakeAvailable(usearch cxxopts)
-find_package(OpenCV REQUIRED COMPONENTS core imgcodecs objdetect)
+find_package(OpenCV REQUIRED COMPONENTS core dnn imgcodecs objdetect)
+find_package(ONNX CONFIG REQUIRED)
+
+# The CMake package in Microsoft's archives names a folder that isn't there, so look for the files instead.
+find_path(ONNXRUNTIME_INCLUDE onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime REQUIRED)
+find_library(ONNXRUNTIME_LIBRARY onnxruntime REQUIRED)
 
 add_executable(faces faces.cpp)
 set_target_properties(faces PROPERTIES COMPILE_WARNING_AS_ERROR ON)
-target_compile_options(faces PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+# USearch fills the output fields of its arguments itself, so ours stay out of the initializers.
+target_compile_options(
+    faces PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wold-style-cast -Wno-missing-field-initializers
+)
+target_include_directories(faces SYSTEM PRIVATE ${ONNXRUNTIME_INCLUDE})
 target_link_libraries(
     faces PRIVATE usearch::cpp forkunion::cpp numkong::cpp smashtable::header stringzilla::cpp cxxopts::cxxopts
-                  ${OpenCV_LIBS}
+                  ${ONNXRUNTIME_LIBRARY} ONNX::onnx_proto ${OpenCV_LIBS}
 )

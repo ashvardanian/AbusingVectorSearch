@@ -124,9 +124,9 @@ Face embeddings are biometric data, which many laws protect, so a real use needs
 
 ## In C++
 
-The C++23 version has the same flags except `--devices`, as it only runs on the CPU for now, and prints the same scores.
-ForkUnion hands out the photos to threads, each with its own copy of both models.
-That was faster than giving SFace large batches and letting OpenCV split the work.
+The C++23 version has the same flags and prints the same scores.
+ForkUnion hands out the photos to threads, each with its own copy of the face detector, while all share one SFace.
+Each thread takes 8 photos in a row for a GPU, so ONNX Runtime can write their embeddings straight into the NumKong matrix.
 
 OpenCV has its own way to compare two faces, `FaceRecognizerSF::match`.
 It overwrites both embeddings with vectors of unit length, so copy them first if you need the originals.
@@ -140,11 +140,20 @@ NumKong leaves them as they are, and compared all 6,000 official pairs faster:
 
 > Both were measured from Python outside the demo, on one thread of a busy Apple M5 Pro, with errors against `f64`.
 
-It needs OpenCV v5, which `brew install opencv` provides on a Mac:
+It needs OpenCV v5, ONNX and ONNX Runtime.
+On a Mac, `brew install opencv` provides the first two, and Microsoft the third:
 
 ```sh
-cmake -B build && cmake --build build --target faces
+brew install opencv
+mkdir -p build
+runtime=onnxruntime-osx-arm64-1.32.0
+curl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$runtime.tgz | tar -xz -C build
+cmake -B build -D CMAKE_PREFIX_PATH=$PWD/build/$runtime -D USEARCH_METAL_ARCH=all
+cmake --build build --target faces
 build/faces --pairs pairs.txt
+build/faces --pairs pairs.txt --devices metal:0 --traversal walk
 ```
+
+`brew install onnxruntime` works too, but took much more CPU time to embed faces without a GPU.
 
 Read more in the [article](https://ashvardanian.com/posts/abusing-vector-search/), and about the engine on the [USearch page](https://www.unum.cloud/engines/usearch).

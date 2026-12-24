@@ -5,14 +5,17 @@
  *  @brief Finds the person in a new photo among enrolled people, or says that they are a stranger.
  *
  *  - OpenCV finds the face and 5 landmarks on it with YuNet: the eyes, the tip of the nose and the
- *    corners of the mouth. It then turns the face upright, and embeds it with SFace.
- *  - ForkUnion spreads the photos over threads, each with its own copy of both models.
+ *    corners of the mouth. It then turns the face upright.
+ *  - ONNX Runtime embeds the upright faces with SFace, in batches on a GPU.
+ *  - ForkUnion spreads the photos over threads, each with its own copy of the detector.
  *  - USearch keeps one @c f16 vector per enrolled photo, with the person as key.
  *  - The nearest enrolled photo names the person, unless it is farther than a threshold.
  *
  *  <tt>--features landmarks</tt> compares where the landmarks are instead of the embeddings, to see
  *  what a neural network adds. <tt>--traversal scan</tt> compares a face with every enrolled one,
  *  while @c walk follows a graph past most of them, for galleries too large to scan.
+ *  <tt>--devices metal:0 --traversal walk</tt> embeds and searches on an Apple GPU, if configured
+ *  with <tt>-D USEARCH_METAL_ARCH=all</tt>.
  *
  *  Scored on Labeled Faces in the Wild, where the second photo of a person called "somebody" is
  *  "somebody/somebody_0002.jpg". People with a single photo are strangers, never enrolled: half of
@@ -52,18 +55,22 @@
 #include <span>         // `std::span`
 #include <stdexcept>    // `std::runtime_error`, `std::invalid_argument`
 #include <string>       // `std::string`
+#include <string_view>  // `std::string_view`
 #include <system_error> // `std::errc`, `std::error_code`
 #include <utility>      // `std::move`
 
 #include <cxxopts.hpp>                // `cxxopts::Options`, `cxxopts::value`
+#include <onnx/onnx_pb.h>             // `onnx::ModelProto`
+#include <onnxruntime_cxx_api.h>      // `Ort::Session`, `Ort::Value`
 #include <opencv2/core.hpp>           // `cv::Mat`, `cv::Ptr`, `cv::setNumThreads`
+#include <opencv2/dnn.hpp>            // `cv::dnn::blobFromImage`
 #include <opencv2/imgcodecs.hpp>      // `cv::imdecode`
 #include <opencv2/objdetect/face.hpp> // `cv::FaceDetectorYN`, `cv::FaceRecognizerSF`
 
 #include <forkunion/forkunion.hpp>     // `fu::pool_t`, `fu::topology_t`
 #include <numkong/numkong.hpp>         // `nk::angular`, `nk::matrix`, `nk::enumerate`
 #include <smashtable/basic_vector.hpp> // `st::vector`
-#include <stringzilla/find.hpp>        // `sz::split`, `sz::rsplit`
+#include <stringzilla/find.hpp>        // `sz::split`, `sz::rsplit`, `sz::partition`
 #include <stringzilla/string.hpp>      // `sz::string_view_t`
 #include <usearch/usearch.hpp>         // `us::dense_index_t`, `us::executor_t`, `us::arena_t`
 
@@ -79,6 +86,12 @@ using bytes_view_t = std::span<std::byte const>;
 
 /** Length of the vectors SFace produces. */
 constexpr std::size_t embedding_dimensions_k = 128;
+
+/** Width and height of the upright faces SFace takes. */
+constexpr std::size_t face_side_k = 112;
+
+/** Faces a GPU embeds at once, while a CPU thread takes them one by one. */
+constexpr std::size_t gpu_batch_size_k = 8;
 
 /** Points YuNet finds on a face, two coordinates each. */
 constexpr std::size_t landmarks_k = 5;
@@ -109,7 +122,7 @@ struct person_t {
     std::size_t last_photo() const { return first_photo + photos_count - 1; }
 };
 
-/** Photos ordered by person, described by one row of @c vectors each. */
+/** Photos ordered by person, described by one row of @c vectors each, padded to whole batches. */
 struct album_t {
     st::vector<fs::path> photos;
     st::vector<person_t> people;
@@ -117,12 +130,17 @@ struct album_t {
     nk::matrix<nk::f32_t> vectors;
 };
 
-/** One thread's networks, as neither is safe to share, and the buffers it reuses. */
+/** One thread's detector, which isn't safe to share, and the buffers it reuses. */
 struct worker_t {
     cv::Ptr<cv::FaceDetectorYN> detector;
-    cv::Ptr<cv::FaceRecognizerSF> recognizer;
+
+    /** Only turns faces upright, so all threads share it. */
+    cv::Ptr<cv::FaceRecognizerSF const> aligner;
     bytes_t file;
-    cv::Mat image, faces, aligned, embedding;
+    cv::Mat image, faces, upright;
+
+    /** The axes are faces, channels, rows and columns. */
+    nk::tensor<nk::f32_t, nk::aligned_allocator<nk::f32_t>, 4> batch;
 };
 
 /** The nearest enrolled person to a photo, or nobody. */
@@ -139,10 +157,16 @@ struct pair_t {
     double distance = infinity_k;
 };
 
-/** An index and the threads it runs on. */
+/** What runs SFace and the searches, both on the same devices. */
 struct engine_t {
+    Ort::Env environment {ORT_LOGGING_LEVEL_ERROR};
+
+    /** One per device, shared by all threads. */
+    st::vector<Ort::Session> networks;
+    std::size_t batch_size = 1;
     us::executor_t executor;
     us::dense_index_t index;
+    usearch_traversal_t traversal = usearch_traversal_scan_k;
 };
 
 /** Throws the @p problem if a status of ForkUnion, NumKong or SmashTable reports a failure. */
@@ -180,6 +204,15 @@ template <typename value_type_>
     return {&rows.data()->raw_, rows.extent(0), rows.extent(1), static_cast<std::size_t>(rows.stride_bytes(0))};
 }
 
+/** Shows a tensor to ONNX Runtime, which reads or fills it in place. */
+template <std::size_t rank_>
+[[nodiscard]] Ort::Value value_of(nk::tensor_span<nk::f32_t, rank_> tensor) {
+    std::array<std::int64_t, rank_> shape;
+    for (auto const [axis, extent] : nk::enumerate(shape)) shape[axis] = static_cast<std::int64_t>(tensor.extent(axis));
+    return Ort::Value::CreateTensor<float>(Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault),
+                                           &tensor.data()->raw_, tensor.numel(), shape.data(), shape.size());
+}
+
 [[nodiscard]] usearch_key_t key_of(std::uint64_t person) {
     return std::bit_cast<usearch_key_t>(std::array<std::uint64_t, 2> {person});
 }
@@ -188,21 +221,134 @@ template <typename value_type_>
     return std::bit_cast<std::array<std::uint64_t, 2>>(key).front();
 }
 
+[[nodiscard]] std::size_t parse_number(sz::string_view_t text) {
+    std::size_t number = 0;
+    auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    if (error != std::errc {} || end != text.data() + text.size())
+        throw std::invalid_argument(std::format("Expected a number, not \"{}\"", std::string_view {text}));
+    return number;
+}
+
+#pragma region Devices
+
+[[nodiscard]] std::size_t dimensions_of(features_t features) {
+    return features == features_t::embedding_k ? embedding_dimensions_k : landmarks_k * 2;
+}
+
+[[nodiscard]] usearch_traversal_t parse_traversal(sz::string_view_t name) {
+    if (name == "scan") return usearch_traversal_scan_k;
+    if (name == "walk") return usearch_traversal_walk_k;
+    throw std::invalid_argument("--traversal must be scan or walk");
+}
+
+[[nodiscard]] usearch_gpu_vendor_t parse_vendor(sz::string_view_t name) {
+    if (name == "cuda") return usearch_gpu_vendor_nvidia_k;
+    if (name == "metal") return usearch_gpu_vendor_apple_k;
+    throw std::invalid_argument("--devices must be cpu, or GPUs like metal:0 or cuda:0,cuda:1");
+}
+
+/** Loads SFace, making its weights constant and its batches @p batch_size faces large. */
+[[nodiscard]] bytes_t load_network(fs::path const& path, std::size_t batch_size) {
+    bytes_t bytes;
+    onnx::ModelProto model;
+    if (!read_file(path, bytes) || !model.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())))
+        throw std::runtime_error("Can't load the recognizer");
+    onnx::GraphProto& graph = *model.mutable_graph();
+    graph.mutable_input()->DeleteSubrange(1, graph.input_size() - 1); // what is listed as an input isn't constant
+    for (onnx::ValueInfoProto* tensor : {graph.mutable_input(0), graph.mutable_output(0)})
+        tensor->mutable_type()->mutable_tensor_type()->mutable_shape()->mutable_dim(0)->set_dim_value(
+            static_cast<std::int64_t>(batch_size));
+    require(bytes.resize(model.ByteSizeLong()), "Out of memory");
+    if (!model.SerializeToArray(bytes.data(), static_cast<int>(bytes.size())))
+        throw std::runtime_error("Can't prepare the recognizer");
+    return bytes;
+}
+
+void add_network(engine_t& engine, bytes_view_t network, Ort::SessionOptions& options) {
+    options.SetIntraOpNumThreads(1); // every photo already has its own thread
+    require(engine.networks.push_back(Ort::Session(engine.environment, network.data(), network.size(), options)),
+            "Out of memory");
+}
+
+[[nodiscard]] engine_t open_cpu(fs::path const& recognizer, usearch_dense_metric_t metric, std::size_t dimensions,
+                                std::size_t threads) {
+    engine_t engine;
+    engine.executor = unwrap(us::executor_t::for_ram({.threads = threads}));
+    require(engine.executor.drain({.mood = usearch_mood_parked_k})); // or they spin while the photos are read
+    engine.index = unwrap(us::dense_index_t::init_ram(
+        {.metric = metric, .quantization = usearch_scalar_f16_k, .dimensions = dimensions}));
+    Ort::SessionOptions options;
+    add_network(engine, load_network(recognizer, engine.batch_size), options);
+    return engine;
+}
+
+/** Opens GPUs of one vendor by names like "cuda:0,cuda:1". */
+[[nodiscard]] engine_t open_gpus(sz::string_view_t devices, fs::path const& recognizer, usearch_dense_metric_t metric,
+                                 std::size_t dimensions) {
+    engine_t engine;
+    engine.batch_size = gpu_batch_size_k;
+    bytes_t const network = load_network(recognizer, engine.batch_size);
+    usearch_gpu_vendor_t const vendor = parse_vendor(sz::partition(devices, ":").before);
+    st::vector<std::int32_t> ordinals;
+    for (sz::string_view_t const device : sz::split(devices, ",")) {
+        auto const parts = sz::partition(device, ":");
+        if (parse_vendor(parts.before) != vendor) throw std::invalid_argument("--devices must share one vendor");
+        auto const ordinal = static_cast<std::int32_t>(parts.after.empty() ? 0 : parse_number(parts.after));
+        require(ordinals.push_back(std::int32_t {ordinal}), "Out of memory");
+
+        Ort::SessionOptions options;
+        if (vendor == usearch_gpu_vendor_apple_k)
+            options.AppendExecutionProvider("CoreML", {{"ModelFormat", "MLProgram"}, {"MLComputeUnits", "CPUAndGPU"}});
+        else {
+            OrtCUDAProviderOptions cuda;
+            cuda.device_id = ordinal;
+            options.AppendExecutionProvider_CUDA(cuda);
+        }
+        add_network(engine, network, options);
+    }
+
+    usearch_vram_options_t const vram {.devices = ordinals.data(), .devices_count = ordinals.size()};
+    engine.executor = unwrap(us::executor_t::for_vram({.vram = vram}));
+    us::arena_t const arena = unwrap(us::arena_t::make({.executor = engine.executor.handle()}));
+    if (unwrap(arena.describe()).vendor != vendor) throw std::runtime_error("USearch wasn't built for these devices");
+    engine.index = unwrap(us::dense_index_t::init_vram(
+        {.metric = metric, .quantization = usearch_scalar_f16_k, .dimensions = dimensions, .vram = vram}));
+    return engine;
+}
+
+/** Puts SFace and an empty index on the CPU or GPUs that <tt>--devices</tt> names. */
+[[nodiscard]] engine_t open_engine(cxxopts::ParseResult const& arguments, features_t features) {
+    std::string const& devices = arguments["devices"].as<std::string>();
+    fs::path const recognizer = arguments["recognizer"].as<std::string>();
+    usearch_traversal_t const traversal = parse_traversal(arguments["traversal"].as<std::string>());
+    if (devices.starts_with("metal") && traversal == usearch_traversal_scan_k)
+        throw std::invalid_argument("Metal can't scan yet, so add --traversal walk");
+    usearch_dense_metric_t const metric = features == features_t::embedding_k ? usearch_dense_metric_angular_k
+                                                                              : usearch_dense_metric_euclidean_k;
+    engine_t engine = devices == "cpu" ? open_cpu(recognizer, metric, dimensions_of(features),
+                                                  arguments["threads"].as<std::size_t>())
+                                       : open_gpus(devices, recognizer, metric, dimensions_of(features));
+    engine.traversal = traversal;
+    return engine;
+}
+
+#pragma endregion Devices
+
 #pragma region Description
 
 /** The name of the folder a photo is in. */
 [[nodiscard]] sz::string_view_t folder_of(fs::path const& photo) {
-    auto parts = sz::rsplit(sz::string_view_t(photo.native()), "/").begin();
+    auto parts = sz::rsplit(sz::string_view_t {photo.native()}, "/").begin();
     return *++parts;
 }
 
 /** Finds the photos of every person, numbering people by the position of their folder. */
-[[nodiscard]] album_t list_photos(fs::path const& root, features_t features) {
+[[nodiscard]] album_t list_photos(fs::path const& root, features_t features, std::size_t batch_size) {
     album_t album;
     for (fs::directory_entry const& entry :
          fs::recursive_directory_iterator(root, fs::directory_options::follow_directory_symlink))
         if (entry.path().extension() == ".jpg")
-            require(album.photos.push_back(fs::path(entry.path())), "Out of memory");
+            require(album.photos.push_back(fs::path {entry.path()}), "Out of memory");
     std::ranges::sort(album.photos);
 
     for (auto const [photo, path] : nk::enumerate(album.photos)) {
@@ -212,20 +358,20 @@ template <typename value_type_>
         ++album.people.back().photos_count;
     }
 
-    std::size_t const dimensions = features == features_t::embedding_k ? embedding_dimensions_k : landmarks_k * 2;
-    auto [vectors, status] = nk::matrix<nk::f32_t>::zeros({album.photos.size(), dimensions});
+    std::size_t const rows = fu::round_up_to_multiple(album.photos.size(), batch_size);
+    auto [vectors, status] = nk::matrix<nk::f32_t>::zeros({rows, dimensions_of(features)});
     require(status, "Out of memory");
     require(album.outcomes.resize(album.photos.size()), "Out of memory");
     album.vectors = std::move(vectors);
     return album;
 }
 
-/** Turns the @p face upright and embeds it. */
-void describe_embedding(worker_t& worker, cv::Mat const& face, nk::vector_span<nk::f32_t> vector) {
-    worker.recognizer->alignCrop(worker.image, face, worker.aligned);
-    worker.recognizer->feature(worker.aligned, worker.embedding);
-    cv::Mat const row(1, static_cast<int>(vector.size()), CV_32F, vector.data());
-    worker.embedding.copyTo(row);
+/** Turns the @p face upright, and writes its red, green and blue planes straight into the batch. */
+void place_upright(worker_t& worker, cv::Mat const& face, std::size_t place) {
+    worker.aligner->alignCrop(worker.image, face, worker.upright);
+    std::array<int, 4> const shape {1, 3, face_side_k, face_side_k};
+    cv::Mat planes(shape.size(), shape.data(), CV_32F, worker.batch.row(place).data());
+    cv::dnn::blobFromImage(worker.upright, planes, 1, {}, {}, true);
 }
 
 /** Centers the landmarks, turns the eyes level, and scales the vector to unit length. */
@@ -243,14 +389,14 @@ void describe_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector) 
     std::complex<float> const turn = std::polar(1 / std::sqrt(squares), -std::arg(points[1] - points[0]));
     for (auto const [point, place] : nk::enumerate(points)) {
         std::complex<float> const placed = (place - center) * turn;
-        vector[point * 2] = nk::f32_t(placed.real());
-        vector[point * 2 + 1] = nk::f32_t(placed.imag());
+        vector[point * 2] = nk::f32_t {placed.real()};
+        vector[point * 2 + 1] = nk::f32_t {placed.imag()};
     }
 }
 
-/** Describes the most central face, as people in the background may be larger. */
+/** Prepares or describes the most central face, as people in the background may be larger. */
 [[nodiscard]] outcome_t describe(worker_t& worker, fs::path const& photo, features_t features,
-                                 nk::vector_span<nk::f32_t> vector) {
+                                 nk::vector_span<nk::f32_t> vector, std::size_t place) {
     if (!read_file(photo, worker.file)) return outcome_t::failed_k;
     cv::Mat const encoded(1, static_cast<int>(worker.file.size()), CV_8U, worker.file.data());
     if (cv::imdecode(encoded, cv::IMREAD_COLOR, &worker.image).empty()) return outcome_t::failed_k;
@@ -259,29 +405,47 @@ void describe_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector) 
     if (!worker.detector->detect(worker.image, worker.faces)) return outcome_t::failed_k;
     if (worker.faces.empty()) return outcome_t::faceless_k;
 
+    cv::Point2f const middle(static_cast<float>(worker.image.cols) / 2, static_cast<float>(worker.image.rows) / 2);
     auto offset_from_center = [&](int face) {
         float const* box = worker.faces.ptr<float>(face); // left, top, width, height
-        return std::hypot(box[0] + box[2] / 2 - worker.image.cols / 2.f, box[1] + box[3] / 2 - worker.image.rows / 2.f);
+        return std::hypot(box[0] + box[2] / 2 - middle.x, box[1] + box[3] / 2 - middle.y);
     };
     int const central = std::ranges::min(std::views::iota(0, worker.faces.rows), {}, offset_from_center);
     cv::Mat const face = worker.faces.row(central);
-    if (features == features_t::embedding_k) describe_embedding(worker, face, vector);
+    if (features == features_t::embedding_k) place_upright(worker, face, place);
     else describe_landmarks(face, vector);
     return outcome_t::described_k;
 }
 
+/** Embeds a whole batch of faces, writing straight into their rows of @p vectors. */
+void embed(worker_t& worker, Ort::Session& network, nk::matrix_span<nk::f32_t> vectors) {
+    char const *const input = "data", *const output = "fc1";
+    Ort::Value const faces = value_of(worker.batch.span());
+    Ort::Value embeddings = value_of(vectors);
+    network.Run(Ort::RunOptions {}, &input, &faces, 1, &output, &embeddings, 1);
+}
+
 /** Describes all photos, failing if any can't be read. */
-void describe_photos(album_t& album, features_t features, std::span<worker_t> workers, fu::pool_t& pool) {
-    auto const fill = [&](std::size_t photo, fu::thread_in_domain_t at) noexcept {
+void describe_photos(album_t& album, features_t features, engine_t& engine, std::span<worker_t> workers,
+                     fu::pool_t& pool) {
+    auto const fill = [&](std::size_t batch, fu::thread_in_domain_t at) noexcept {
+        std::size_t const first = batch * engine.batch_size;
+        std::size_t const last = std::min(first + engine.batch_size, album.photos.size());
+        worker_t& worker = workers[at.thread];
         try {
-            album.outcomes[photo] = describe(workers[at.thread], album.photos[photo], features,
-                                             album.vectors.row(photo).as_vector());
+            for (std::size_t const photo : std::views::iota(first, last))
+                album.outcomes[photo] = describe(worker, album.photos[photo], features,
+                                                 album.vectors.row(photo).as_vector(), photo - first);
+            if (features == features_t::embedding_k)
+                embed(worker, engine.networks[at.thread % engine.networks.size()],
+                      album.vectors[nk::range(first, first + engine.batch_size), nk::slice]);
         }
         catch (std::exception const&) {
-            album.outcomes[photo] = outcome_t::failed_k; // OpenCV throws, which would end the process from here
+            // Leaving a worker thread with an exception would end the process
+            std::ranges::fill(std::span(album.outcomes).subspan(first, last - first), outcome_t::failed_k);
         }
     };
-    require(pool.for_n_dynamic(album.photos.size(), fill), "Can't use the threads");
+    require(pool.for_n_dynamic(fu::div_ceil(album.photos.size(), engine.batch_size), fill), "Can't use the threads");
 
     auto const failed = std::ranges::count(album.outcomes, outcome_t::failed_k);
     if (failed) throw std::runtime_error(std::format("Can't read or describe {} photos", failed));
@@ -292,14 +456,6 @@ void describe_photos(album_t& album, features_t features, std::span<worker_t> wo
 #pragma endregion Description
 
 #pragma region Identification
-
-[[nodiscard]] engine_t make_engine(album_t const& album, features_t features, std::size_t threads) {
-    usearch_dense_metric_t const metric = features == features_t::embedding_k ? usearch_dense_metric_angular_k
-                                                                              : usearch_dense_metric_euclidean_k;
-    return {unwrap(us::executor_t::for_ram({.threads = threads})),
-            unwrap(us::dense_index_t::init_ram(
-                {.metric = metric, .quantization = usearch_scalar_f16_k, .dimensions = album.vectors.extent(1)}))};
-}
 
 /** Stores the first photos of everyone with more than one, under their person, and counts them. */
 [[nodiscard]] std::size_t enroll(engine_t const& engine, album_t const& album, std::size_t photos_per_person) {
@@ -320,12 +476,12 @@ void describe_photos(album_t& album, features_t features, std::span<worker_t> wo
 }
 
 /** Finds the nearest enrolled person to every photo in the album. */
-[[nodiscard]] st::vector<answer_t> identify(engine_t const& engine, album_t const& album,
-                                            usearch_traversal_t traversal) {
+[[nodiscard]] st::vector<answer_t> identify(engine_t const& engine, album_t const& album) {
     us::arena_t arena = unwrap(us::arena_t::make({.executor = engine.executor.handle()}));
     usearch_matches_view_t const matches = unwrap(
         engine.index.on(engine.executor)
-            .search<float>(rows_of(album.vectors.view()), 1, arena, {.traversal = traversal}));
+            .search<float>(rows_of(album.vectors[nk::range(0, album.photos.size()), nk::slice]), 1, arena,
+                           {.traversal = engine.traversal}));
     st::vector<answer_t> answers;
     require(answers.resize(album.photos.size()), "Out of memory");
     for (auto const [photo, outcome] : nk::enumerate(album.outcomes)) {
@@ -336,7 +492,8 @@ void describe_photos(album_t& album, features_t features, std::span<worker_t> wo
 }
 
 void print_share(char const* what, std::size_t part, std::size_t whole) {
-    std::println("{:<42} {:>5} of {:>5}  {:6.2f}%", what, part, whole, 100.0 * part / whole);
+    std::println("{:<42} {:>5} of {:>5}  {:6.2f}%", what, part, whole,
+                 100 * static_cast<double>(part) / static_cast<double>(whole));
 }
 
 /** Prints how often known people are named and strangers are turned away. */
@@ -346,11 +503,12 @@ void score_identification(album_t const& album, std::span<answer_t const> answer
     for (person_t const& person : album.people) {
         if (person.photos_count > 1) continue;
         st::vector<double>& half = calibration.size() == test.size() ? calibration : test;
-        require(half.push_back(double(answers[person.first_photo].distance)), "Out of memory");
+        require(half.push_back(double {answers[person.first_photo].distance}), "Out of memory");
     }
     if (test.empty()) throw std::runtime_error("At least two people must have a single photo");
     std::ranges::sort(calibration);
-    double const threshold = calibration[static_cast<std::size_t>(calibration.size() * tolerated_strangers_k)];
+    double const threshold =
+        calibration[static_cast<std::size_t>(static_cast<double>(calibration.size()) * tolerated_strangers_k)];
     std::println("Enrolled {} photos, accepting distances below {:.3f}", enrolled, threshold);
 
     std::size_t known = 0, ranked = 0, named = 0, misnamed = 0;
@@ -366,8 +524,8 @@ void score_identification(album_t const& album, std::span<answer_t const> answer
     print_share("Known people ranked first", ranked, known);
     print_share("Known people ranked first and accepted", named, known);
     print_share("Known people accepted as somebody else", misnamed, known);
-    print_share("Unseen strangers accepted as somebody",
-                std::ranges::count_if(test, [&](double distance) { return distance < threshold; }), test.size());
+    auto const greeted = std::ranges::count_if(test, [&](double distance) { return distance < threshold; });
+    print_share("Unseen strangers accepted as somebody", static_cast<std::size_t>(greeted), test.size());
 }
 
 #pragma endregion Identification
@@ -377,10 +535,8 @@ void score_identification(album_t const& album, std::span<answer_t const> answer
 /** Finds photo @p number of the person whose photos are in @p folder. */
 [[nodiscard]] std::size_t locate(album_t const& album, sz::string_view_t folder, sz::string_view_t number) {
     person_t const* person = std::ranges::lower_bound(album.people, folder, {}, &person_t::folder);
-    std::size_t parsed = 0;
-    std::errc const error = std::from_chars(number.data(), number.data() + number.size(), parsed).ec;
-    if (person == album.people.end() || person->folder != folder || error != std::errc {} || !parsed ||
-        parsed > person->photos_count)
+    std::size_t const parsed = parse_number(number);
+    if (person == album.people.end() || person->folder != folder || !parsed || parsed > person->photos_count)
         throw std::runtime_error("The pairs name a photo that isn't there");
     return person->first_photo + parsed - 1;
 }
@@ -417,8 +573,9 @@ void measure_pairs(album_t const& album, std::span<pair_t> pairs) {
 }
 
 [[nodiscard]] std::size_t count_told_apart(std::span<pair_t const> pairs, double threshold) {
-    return std::ranges::count_if(pairs,
-                                 [&](pair_t const& pair) { return (pair.distance < threshold) == pair.same_person; });
+    auto const told_apart = std::ranges::count_if(
+        pairs, [&](pair_t const& pair) { return (pair.distance < threshold) == pair.same_person; });
+    return static_cast<std::size_t>(told_apart);
 }
 
 /** Prints the accuracy of the official test, choosing each fold's threshold on the other ones. */
@@ -453,6 +610,8 @@ void score_verification(std::span<pair_t const> pairs) {
         cxxopts::value<std::size_t>()->default_value("1"));
     add("traversal", "How to find the nearest person: scan or walk",
         cxxopts::value<std::string>()->default_value("scan"));
+    add("devices", "Where to embed and search: cpu, or GPUs like metal:0 or cuda:0,cuda:1",
+        cxxopts::value<std::string>()->default_value("cpu"));
     add("threads", "CPU threads, or 0 for all cores", cxxopts::value<std::size_t>()->default_value("0"));
     add("help", "Print this message");
     return options;
@@ -464,61 +623,59 @@ void score_verification(std::span<pair_t const> pairs) {
     throw std::invalid_argument("--features must be embedding or landmarks");
 }
 
-[[nodiscard]] usearch_traversal_t parse_traversal(sz::string_view_t name) {
-    if (name == "scan") return usearch_traversal_scan_k;
-    if (name == "walk") return usearch_traversal_walk_k;
-    throw std::invalid_argument("--traversal must be scan or walk");
-}
-
-/** Loads one copy of both networks on every thread of the @p pool. */
-[[nodiscard]] st::vector<worker_t> make_workers(fs::path const& detector, fs::path const& recognizer, float confidence,
+/** Loads one copy of the detector on every thread of the @p pool. */
+[[nodiscard]] st::vector<worker_t> make_workers(cxxopts::ParseResult const& arguments, std::size_t batch_size,
                                                 fu::pool_t& pool) {
     cv::setNumThreads(1); // every photo already has its own thread
+    std::string const& detector = arguments["detector"].as<std::string>();
+    float const confidence = arguments["confidence"].as<float>();
+    cv::Ptr<cv::FaceRecognizerSF const> const aligner = cv::FaceRecognizerSF::create(
+        arguments["recognizer"].as<std::string>(), "");
     st::vector<worker_t> workers;
     require(workers.resize(pool.threads_count()), "Out of memory");
     auto const load = [&](std::size_t thread) noexcept {
         try {
-            workers[thread].detector = cv::FaceDetectorYN::create(detector.native(), "", {}, confidence);
-            workers[thread].recognizer = cv::FaceRecognizerSF::create(recognizer.native(), "");
+            auto [batch, status] = decltype(worker_t::batch)::zeros({batch_size, 3, face_side_k, face_side_k});
+            require(status, "Out of memory");
+            workers[thread].batch = std::move(batch);
+            workers[thread].aligner = aligner;
+            workers[thread].detector = cv::FaceDetectorYN::create(detector, "", {}, confidence);
         }
         catch (std::exception const&) {
-            workers[thread].recognizer.reset(); // reported after the join
+            workers[thread].detector.reset(); // reported after the join
         }
     };
     require(pool.for_threads(load), "Can't use the threads");
-    if (std::ranges::any_of(workers, &cv::Ptr<cv::FaceRecognizerSF>::empty, &worker_t::recognizer))
-        throw std::runtime_error("Can't load the models");
+    if (std::ranges::any_of(workers, &cv::Ptr<cv::FaceDetectorYN>::empty, &worker_t::detector))
+        throw std::runtime_error("Can't load the detector");
     return workers;
 }
 
-/** Lists and describes the photos, stopping its threads before USearch starts its own. */
-[[nodiscard]] album_t load_album(cxxopts::ParseResult const& arguments, features_t features) {
-    album_t album = list_photos(arguments["photos"].as<std::string>(), features);
+/** Lists and describes the photos, stopping its threads before USearch needs its own. */
+[[nodiscard]] album_t load_album(cxxopts::ParseResult const& arguments, features_t features, engine_t& engine) {
+    album_t album = list_photos(arguments["photos"].as<std::string>(), features, engine.batch_size);
     fu::topology_t topology;
     require(topology.harvest(), "Can't inspect the CPU");
     std::size_t const requested = arguments["threads"].as<std::size_t>();
     fu::pool_t pool;
     require(pool.spawn(topology, requested ? requested : topology.logical_cores_count(), fu::caller_inclusive_k),
             "Can't start the threads");
-    st::vector<worker_t> workers = make_workers(arguments["detector"].as<std::string>(),
-                                                arguments["recognizer"].as<std::string>(),
-                                                arguments["confidence"].as<float>(), pool);
-    describe_photos(album, features, workers, pool);
+    st::vector<worker_t> workers = make_workers(arguments, engine.batch_size, pool);
+    describe_photos(album, features, engine, workers, pool);
     return album;
 }
 
 void run(cxxopts::ParseResult const& arguments) {
     features_t const features = parse_features(arguments["features"].as<std::string>());
-    usearch_traversal_t const traversal = parse_traversal(arguments["traversal"].as<std::string>());
-    album_t const album = load_album(arguments, features);
+    engine_t engine = open_engine(arguments, features);
+    album_t const album = load_album(arguments, features, engine);
     if (arguments.count("pairs") && features == features_t::embedding_k) {
         st::vector<pair_t> pairs = read_pairs(album, arguments["pairs"].as<std::string>());
         measure_pairs(album, pairs);
         score_verification(pairs);
     }
-    engine_t const engine = make_engine(album, features, arguments["threads"].as<std::size_t>());
     std::size_t const enrolled = enroll(engine, album, arguments["photos-per-person"].as<std::size_t>());
-    score_identification(album, identify(engine, album, traversal), enrolled);
+    score_identification(album, identify(engine, album), enrolled);
 }
 
 int main(int count, char** values) {
