@@ -9,15 +9,15 @@ Look at the first line, then at how every holding has a twin in the same portfol
 ```text
 8 holdings in 5 industries swing like 1.3 unrelated stocks
 
-Holding   Closest holding   Closest outside stocks, by correlation without the market
-AAPL      MSFT 0.62         AMP 0.57, GLW 0.57, TROW 0.56, APH 0.54
-MSFT      AAPL 0.62         ADBE 0.73, ANSS 0.72, VRSN 0.68, PYPL 0.68
-JPM       BAC 0.86          PNC 0.81, C 0.78, GS 0.76, MS 0.76
-BAC       JPM 0.86          PNC 0.82, AMP 0.82, MS 0.80, C 0.77
-XOM       CVX 0.53          EQNR 0.64, EMR 0.55, COP 0.53, BP 0.52
-CVX       XOM 0.53          AGO 0.64, KMI 0.63, COP 0.61, MNR 0.58
-KO        PEP 0.64          CMS 0.67, LNT 0.67, AWK 0.66, DUK 0.65
-PEP       KO 0.64           XEL 0.79, POR 0.79, IDA 0.77, CMS 0.76
+Holding   Closest holding   Closest outside stocks, by rank correlation without the market
+AAPL      MSFT 0.50         APH 0.56, NVDA 0.51, INTC 0.51, TXN 0.51
+MSFT      AAPL 0.50         ADBE 0.71, SNPS 0.68, GOOGL 0.66, MA 0.65
+JPM       BAC 0.78          C 0.74, PNC 0.73, MS 0.73, GS 0.69
+BAC       JPM 0.78          C 0.75, MS 0.73, PNC 0.72, MTB 0.69
+XOM       CVX 0.56          EQNR 0.58, SLB 0.49, EMR 0.49, EOG 0.48
+CVX       XOM 0.56          COP 0.43, BP 0.41, EOG 0.37, CVE 0.37
+KO        PEP 0.68          MDLZ 0.57, PG 0.55, CMS 0.55, CHD 0.54
+PEP       KO 0.68           MDLZ 0.65, PG 0.65, CL 0.64, NEE 0.59
 ```
 
 ## How It Works
@@ -31,19 +31,19 @@ All the work is in choosing the numbers:
 - __Correlation__ is the same product after scaling each centered row to unit length, so only the direction counts, from −1 to 1.
   This demo applies it to returns, the relative changes from day to day.
 - __Correlation without the market__ also removes what the average company did each day, as on most days all stocks move together.
+- __Rank correlation__ keeps only the order of those days, from the worst to the best, so one crash or takeover can't outweigh the rest of the year.
 
-The last one takes three lines, where `normalize` centers every row and scales it to unit length:
+A year of 256 trading days has exactly as many ranks as an 8-bit integer has values, so nothing is rounded:
 
 ```python
-normalize_returns(prices, end, rows)
-rows -= rows.mean(axis=0)
-normalize(rows)
+days = np.argsort(rows, axis=1)
+np.put_along_axis(np.asarray(ranks), days, np.arange(-128, 128, dtype=np.int8)[None], axis=1)
 ```
 
 [USearch](https://github.com/unum-cloud/USearch) links similar vectors into a graph and walks it, so a query meets only a part of all companies.
 Its filter keeps the walk going through your own holdings, but leaves them out of the answer.
 [NumKong](https://github.com/ashvardanian/NumKong) multiplies all pairs of vectors, which gives the exact answer to compare with.
-Both store the numbers as `bf16`, a 16-bit float with the range of a 32-bit one.
+Both store ranks as `i8`, and the other numbers as `bf16`, a 16-bit float with the range of a 32-bit one.
 
 ## Results
 
@@ -56,12 +56,16 @@ This is how often the 10 closest companies do:
 | Covariance of prices           |          3.0% |           100.0% |
 | Correlation of returns         |         23.6% |            99.6% |
 | Correlation without the market |         26.9% |           100.0% |
+| Ranks without the market       |         37.4% |           100.0% |
 
 > 4,017 companies over 256 trading days, up to April 1, 2020.
 > "Found by USearch" is the share of the exact 10 closest companies that the graph walk also returns.
 
 - __Raw prices fail.__
   The 2023 version of this demo compared them, and did worse than random pairs, as a few expensive stocks became everyone's neighbors.
+- __Ranks win.__
+  Clipping extreme returns helps almost as much, so the gain comes from ignoring outliers, but ranks need no threshold.
+  In each of the four years before, they helped less.
 - __Links on the same day last.__
   The closest companies of one year keep more than half of their correlation in the following one.
 - __Delayed links don't.__
@@ -69,10 +73,10 @@ This is how often the 10 closest companies do:
 - __The crash makes it look worse.__
   The year includes March 2020, when almost everything fell at once.
 
-| Correlation of the 10 closest | That year | Next year |
-| :---------------------------- | --------: | --------: |
-| On the same day               |      0.37 |      0.21 |
-| 1 to 5 days later             |      0.22 |      0.00 |
+| Rank correlation of the 10 closest | That year | Next year |
+| :--------------------------------- | --------: | --------: |
+| On the same day                    |      0.38 |      0.25 |
+| 1 to 5 days later                  |      0.19 |      0.00 |
 
 A graph is barely needed for one year of these companies, as NumKong multiplies all pairs faster than USearch walks its graph.
 With NumPy, ranking those products is the slow part.

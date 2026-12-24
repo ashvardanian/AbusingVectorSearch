@@ -1,17 +1,18 @@
 """Expose the holdings of a portfolio that move as one, and the outside stocks that each of them shadows.
 
-Covariance of raw prices favors expensive stocks, so three views of the same year compete on one score,
+Covariance of raw prices favors expensive stocks, so four views of the same year compete on one score,
 the share of the 10 closest stocks that come from the same industry:
 
 - Centered prices, where an inner product is proportional to covariance.
 - Centered daily returns of unit length, where an inner product is exactly correlation.
 - The same returns without the average of all stocks, as on most days the whole market moves together.
+- The ranks of those returns, from -128 on the worst day to 127 on the best, so a few wild days can't outweigh the rest.
 
-One inner product serves them all, and both libraries store its inputs as `bfloat16`:
+One inner product serves them all. Both libraries store its inputs as `bfloat16`, and the 256 ranks exactly as `int8`:
 
 - USearch walks a graph over the rows, scoring only a few of them per query.
 - NumKong scores all pairs as one matrix product, which is the ground truth for USearch.
-- NumPy views that product without copying and partially sorts it.
+- NumPy partially sorts that product without copying it.
 
 Some pairs match by luck, so the same pairs are measured again in the following year.
 Stocks that move on the same day keep much of their correlation, while those that seem to follow others
@@ -153,50 +154,64 @@ def remove_market(prices: NDArray[np.float32], end: int, rows: NDArray[np.float3
     normalize(rows)
 
 
-VIEWS: dict[str, Callable[[NDArray[np.float32], int, NDArray[np.float32]], None]] = {
-    "Covariance of prices": center_prices,
-    "Correlation of returns": normalize_returns,
-    "Correlation without the market": remove_market,
+def narrow(rows: NDArray[np.float32]) -> nk.Tensor:
+    """Round every number to `bfloat16`."""
+    return nk.astype(rows, nk.bfloat16)
+
+
+def rank(rows: NDArray[np.float32]) -> nk.Tensor:
+    """Number the days of every row from its worst to its best, so that inner products follow rank correlation."""
+    ranks = nk.empty(rows.shape, dtype="int8")
+    days = np.argsort(rows, axis=1)
+    np.put_along_axis(np.asarray(ranks), days, np.arange(-128, 128, dtype=np.int8)[None], axis=1)
+    return ranks
+
+
+VIEWS: dict[str, tuple[Callable[..., None], Callable[[NDArray[np.float32]], nk.Tensor]]] = {
+    "Covariance of prices": (center_prices, narrow),
+    "Correlation of returns": (normalize_returns, narrow),
+    "Correlation without the market": (remove_market, narrow),
+    "Ranks without the market": (remove_market, rank),
 }
-"""Ways to turn the same year of prices into rows, with names for the table of scores."""
+"""Ways to turn the same year of prices into rows and to store them, with names for the table of scores."""
 
 
-def create_index(device: Device) -> DenseIndex:
+def create_index(device: Device, scalar: Scalar) -> DenseIndex:
     """Create an empty index of inner products in the memory of a device."""
     if device == "metal":
-        return DenseIndex.init_vram(DAYS, DenseMetric.INNER, Scalar.BF16, connectivity=CONNECTIVITY, devices=[0])
-    return DenseIndex.init_ram(DAYS, DenseMetric.INNER, Scalar.BF16, connectivity=CONNECTIVITY)
+        return DenseIndex.init_vram(DAYS, DenseMetric.INNER, scalar, connectivity=CONNECTIVITY, devices=[0])
+    return DenseIndex.init_ram(DAYS, DenseMetric.INNER, scalar, connectivity=CONNECTIVITY)
 
 
-def build_index(rows: NDArray[np.float32], device: Device, executor: Executor) -> DenseIndex:
+def build_index(rows: nk.Tensor, device: Device, executor: Executor) -> DenseIndex:
     """Index rows under their row numbers."""
-    index = create_index(device)
+    index = create_index(device, Scalar.I8 if rows.dtype == "int8" else Scalar.BF16)
     index.on(executor).insert(np.arange(len(rows)), rows)
     return index
 
 
-def find_neighbors(
-    index: DenseIndex, executor: Executor, arena: Arena, queries: NDArray[np.float32]
-) -> NDArray[np.intp]:
+def drop_self(neighbors: NDArray[np.intp]) -> NDArray[np.intp]:
+    """Drop the row itself from the matches of every row, or the last match where it isn't among them."""
+    is_self = neighbors == np.arange(len(neighbors))[:, None]
+    return np.take_along_axis(neighbors, np.argsort(is_self, axis=1, stable=True)[:, :NEIGHBORS], axis=1)
+
+
+def find_neighbors(index: DenseIndex, executor: Executor, arena: Arena, queries: nk.Tensor) -> NDArray[np.intp]:
     """Find the closest rows to every query, except for the row with the same number."""
     matches = index.on(executor).search(queries, NEIGHBORS + 1, arena, expansion_factor=EXPANSION)
-    rows = keys_to_integers(matches.keys).astype(np.intp)
-    is_self = rows == np.arange(len(queries))[:, None]
-    return np.take_along_axis(rows, np.argsort(is_self, axis=1, stable=True)[:, :NEIGHBORS], axis=1)
+    return drop_self(keys_to_integers(matches.keys).astype(np.intp))
 
 
-def find_exact_neighbors(rows: NDArray[np.float32], stored: nk.Tensor, products: nk.Tensor) -> NDArray[np.intp]:
+def find_exact_neighbors(rows: nk.Tensor) -> NDArray[np.intp]:
     """Find the closest other rows to every row by multiplying all pairs, one block of rows at a time."""
-    nk.astype(rows, "bfloat16", out=stored)
-    packed = nk.dots_pack(stored)
-    neighbors = np.empty((len(rows), NEIGHBORS), dtype=np.intp)
+    packed = nk.dots_pack(rows)
+    neighbors = np.empty((len(rows), NEIGHBORS + 1), dtype=np.intp)
     for begin in range(0, len(rows), BLOCK_ROWS):
-        end = min(begin + BLOCK_ROWS, len(rows))
-        nk.dots_packed(stored[begin:end], packed, out=products[: end - begin], threads=0)
-        block = np.asarray(products)[: end - begin]
-        block[np.arange(end - begin), np.arange(begin, end)] = -np.inf
-        neighbors[begin:end] = np.argpartition(block, -NEIGHBORS, axis=1)[:, -NEIGHBORS:]
-    return neighbors
+        products = nk.dots_packed(rows[begin : begin + BLOCK_ROWS], packed, threads=0)
+        closest = np.argpartition(products, -NEIGHBORS - 1, axis=1)[:, -NEIGHBORS - 1 :]
+        # The partition puts the weakest match first, but `drop_self` expects it last
+        neighbors[begin : begin + BLOCK_ROWS] = closest[:, ::-1]
+    return drop_self(neighbors)
 
 
 def same_industry_share(neighbors: NDArray[np.intp], industries: NDArray[np.intp]) -> float:
@@ -204,18 +219,12 @@ def same_industry_share(neighbors: NDArray[np.intp], industries: NDArray[np.intp
     return (industries[neighbors] == industries[:, None]).mean()
 
 
-def average_correlation(
-    leaders: NDArray[np.float32],
-    followers: NDArray[np.float32],
-    neighbors: NDArray[np.intp],
-    matched: NDArray[np.float32],
-) -> float:
-    """Average the correlation of every leader with the followers matched to it."""
-    total = 0.0
-    for rank in range(NEIGHBORS):
-        np.take(followers, neighbors[:, rank], axis=0, out=matched, mode="clip")
-        total += np.einsum("ij,ij->i", leaders, matched).mean()
-    return total / NEIGHBORS
+def average_correlation(leaders: nk.Tensor, followers: nk.Tensor, neighbors: NDArray[np.intp]) -> float:
+    """Average the rank correlation of every leader with the followers matched to it."""
+    distances = np.empty((NEIGHBORS, len(leaders)), dtype=np.float64)
+    for place, matched in enumerate(neighbors.T):
+        nk.angular(leaders, np.take(followers, matched, axis=0), out=distances[place])
+    return 1 - float(np.mean(distances))
 
 
 def compare_views(market: Market, device: Device, executor: Executor) -> None:
@@ -227,13 +236,12 @@ def compare_views(market: Market, device: Device, executor: Executor) -> None:
     print(f"{'Same industry among 10 neighbors':<34}{'NumKong':>10}{'USearch':>10}{'Recall':>10}")
     print(f"{'Random pairs':<34}{chance:>10.1%}{chance:>10.1%}")
     rows = np.empty((count, DAYS), dtype=np.float32)
-    stored = nk.empty((count, DAYS), dtype="bfloat16")
-    products = nk.empty((BLOCK_ROWS, count), dtype="float32")
     arena = Arena(executor)
-    for name, fill in VIEWS.items():
+    for name, (fill, store) in VIEWS.items():
         fill(market.prices, LISTED_DAYS, rows)
-        approximate = find_neighbors(build_index(rows, device, executor), executor, arena, rows)
-        exact = find_exact_neighbors(rows, stored, products)
+        stored = store(rows)
+        approximate = find_neighbors(build_index(stored, device, executor), executor, arena, stored)
+        exact = find_exact_neighbors(stored)
         recall = (approximate[:, :, None] == exact[:, None, :]).any(axis=2).mean()
         exact_share = same_industry_share(exact, industries)
         approximate_share = same_industry_share(approximate, industries)
@@ -243,19 +251,22 @@ def compare_views(market: Market, device: Device, executor: Executor) -> None:
 def compare_delays(prices: NDArray[np.float32], device: Device, executor: Executor) -> None:
     """Print how correlated the best leaders and followers of one year remain in the next one."""
     next_end, end = LISTED_DAYS, LISTED_DAYS - DAYS
-    followers, next_followers, leaders, matched = np.empty((4, len(prices), DAYS), dtype=np.float32)
-    remove_market(prices, end, followers)
-    remove_market(prices, next_end, next_followers)
+    rows = np.empty((len(prices), DAYS), dtype=np.float32)
+    remove_market(prices, end, rows)
+    followers = rank(rows)
+    remove_market(prices, next_end, rows)
+    next_followers = rank(rows)
     index = build_index(followers, device, executor)
     arena = Arena(executor)
-    print(f"\n{'Correlation of 10 best matches':<34}{'That year':>10}{'Next year':>10}")
+    print(f"\n{'Rank correlation of 10 best matches':<36}{'That year':>10}{'Next year':>10}")
     for delay in range(MAX_DELAY + 1):
-        remove_market(prices, end - delay, leaders)
+        remove_market(prices, end - delay, rows)
+        leaders = rank(rows)
         neighbors = find_neighbors(index, executor, arena, leaders)
-        found = average_correlation(leaders, followers, neighbors, matched)
-        remove_market(prices, next_end - delay, leaders)
-        kept = average_correlation(leaders, next_followers, neighbors, matched)
-        print(f"{f'Delay in trading days: {delay}':<34}{found:>10.3f}{kept:>10.3f}")
+        found = average_correlation(leaders, followers, neighbors)
+        remove_market(prices, next_end - delay, rows)
+        kept = average_correlation(rank(rows), next_followers, neighbors)
+        print(f"{f'Delay in trading days: {delay}':<36}{found:>10.3f}{kept:>10.3f}")
 
 
 def read_portfolio(tickers: pd.Index) -> NDArray[np.intp]:
@@ -279,21 +290,16 @@ def compare_diversity(held: NDArray[np.intp], returns: NDArray[np.float32], indu
     print(f"swing like {unrelated:.1f} unrelated stocks\n")
 
 
-def compare_holdings(
-    held: NDArray[np.intp],
-    rows: NDArray[np.float32],
-    tickers: pd.Index,
-    index: DenseIndex,
-    packed_rows: nk.PackedMatrix,
-) -> None:
+def compare_holdings(held: NDArray[np.intp], ranks: nk.Tensor, tickers: pd.Index, index: DenseIndex) -> None:
     """Print the closest other holding and the closest outside stocks for every holding."""
-    outside = index.search(rows[held], SHADOWS, predicate=lambda key: int(key) not in held)
+    queries = np.take(ranks, held, axis=0)
+    outside = index.search(queries, SHADOWS, predicate=lambda key: int(key) not in held)
     shadows = keys_to_integers(outside.keys).astype(np.intp)
-    correlations = np.asarray(nk.dots_packed(nk.astype(rows[held], "bfloat16"), packed_rows))
+    correlations = 1 - np.asarray(nk.cdist(queries, ranks, "angular"))
     among_held = correlations[:, held]
     np.fill_diagonal(among_held, -np.inf)
     twins = held[among_held.argmax(axis=1)]
-    print(f"{'Holding':<10}{'Closest holding':<18}Closest outside stocks, by correlation without the market")
+    print(f"{'Holding':<10}{'Closest holding':<18}Closest outside stocks, by rank correlation without the market")
     for row, twin, others, scores in zip(held, twins, shadows, correlations, strict=True):
         twin_text, *other_texts = (f"{tickers[match]} {scores[match]:.2f}" for match in (twin, *others))
         print(f"{tickers[row]:<10}{twin_text:<18}{', '.join(other_texts)}")
@@ -313,13 +319,13 @@ def main(stocks: Path, equities: Path, device: Device) -> None:
     normalize_returns(market.prices, LISTED_DAYS, returns)
     remove_market(market.prices, LISTED_DAYS, rows)
     # Few queries need no thread pool, and Metal walks take no Python predicates
-    index = create_index("cpu")
-    index.insert(np.arange(len(rows)), rows)
-    packed_rows = nk.dots_pack(nk.astype(rows, "bfloat16"))
+    index = create_index("cpu", Scalar.I8)
+    ranks = rank(rows)
+    index.insert(np.arange(len(ranks)), ranks)
     while True:
         held = read_portfolio(market.companies.index)
         compare_diversity(held, returns, market.companies.to_numpy())
-        compare_holdings(held, rows, market.companies.index, index, packed_rows)
+        compare_holdings(held, ranks, market.companies.index, index)
 
 
 if __name__ == "__main__":
