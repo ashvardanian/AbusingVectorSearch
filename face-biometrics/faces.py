@@ -7,7 +7,8 @@ Pick what the faces are compared by, to see what a neural network adds:
 
 Each library does one step:
 
-- OpenCV finds the face and those 5 landmarks with YuNet, turns the face upright, and embeds it with SFace.
+- OpenCV finds the face and those 5 landmarks with YuNet, and turns the face upright.
+- ONNX Runtime embeds the upright faces with SFace, in batches on a GPU.
 - USearch keeps one `f16` vector per enrolled photo, with the person as the key, and finds the nearest one.
 - NumKong compares the official pairs by the same angle, whatever the length of their vectors.
 - NumPy picks the distance beyond which even the nearest person is a stranger, and counts the mistakes.
@@ -20,7 +21,7 @@ Pick how USearch looks for the nearest person, as a wrong name may cost more tha
 - `uv run faces.py --traversal scan` compares a face with every enrolled one, so it never misses the nearest.
 - `uv run faces.py --traversal walk` follows a graph past most of them, for galleries too large to scan.
 
-`--device metal --traversal walk` walks the graph on an Apple GPU, if USearch is built with its Metal kernels,
+`--devices metal:0 --traversal walk` embeds and searches on an Apple GPU, if USearch is built with its Metal kernels,
 by adding `--config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all` after `uv run`.
 
 Photos and pairs: https://ndownloader.figshare.com/files/5976018 and https://ndownloader.figshare.com/files/5976006
@@ -33,20 +34,22 @@ Date: December 23, 2026
 
 import os
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
 import cv2
 import numkong as nk
 import numpy as np
+import onnx
+import onnxruntime as ort
 from numpy.typing import NDArray
-from usearch import DenseIndex, DenseMetric, Executor, Scalar, Traversal
+from usearch import Arena, DenseIndex, DenseMetric, Executor, GPUVendor, Scalar, Traversal
 from usearch.keys import keys_to_integers
 
-
-Device = Literal["cpu", "metal"]
-"""Processors that can store and search the faces."""
 
 Features = Literal["embedding", "landmarks"]
 """Descriptions of a face that can be compared."""
@@ -56,6 +59,9 @@ Strategy = Literal["scan", "walk"]
 
 TRAVERSALS: dict[Strategy, Traversal] = {"scan": Traversal.SCAN, "walk": Traversal.WALK}
 """USearch traversal behind each strategy."""
+
+VENDORS = {"cuda": GPUVendor.NVIDIA, "metal": GPUVendor.APPLE}
+"""Prefixes of GPUs in `--devices`."""
 
 DIMENSIONS: dict[Features, int] = {"embedding": 128, "landmarks": 10}
 """Length of each description."""
@@ -83,14 +89,61 @@ class Album(NamedTuple):
     """Description of the face in every photo."""
 
 
-def describe(faces: NDArray, image: NDArray, recognizer: cv2.FaceRecognizerSF, features: Features) -> NDArray:
-    """Describe the most central face by one vector, as people in the background may be larger."""
+class Engine(NamedTuple):
+    """What runs SFace, on how many faces at once, and what runs the searches."""
+
+    providers: list[tuple[str, dict[str, str]]]
+    batch_size: int
+    start_executor: Callable[[], Executor]
+    make_index: Callable[..., DenseIndex]
+    traversal: Traversal
+
+
+def open_engine(devices: str, traversal: Strategy, threads: int) -> Engine:
+    """Use CPU threads, or open GPUs of one vendor by names like `cuda:0,cuda:1`."""
+    if devices == "cpu":
+        # Idle threads would spin while the photos are read, so they start later
+        start = partial(Executor.for_ram, threads=threads)
+        return Engine([("CPUExecutionProvider", {})], 1, start, DenseIndex.init_ram, TRAVERSALS[traversal])
+    vendors, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    ordinals = [int(number or 0) for number in numbers]
+    executor = Executor.for_vram(devices=ordinals)
+    if {VENDORS.get(vendor) for vendor in vendors} != {Arena(executor).describe().vendor}:
+        raise SystemExit(f"USearch wasn't built for {devices}")
+    if "metal" in vendors and traversal == "scan":
+        raise SystemExit("Metal can't scan yet, so add --traversal walk")
+    if "metal" in vendors:
+        providers = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"})]
+    else:
+        providers = [("CUDAExecutionProvider", {"device_id": str(ordinal)}) for ordinal in ordinals]
+    if providers[0][0] not in ort.get_available_providers():
+        raise SystemExit(f"ONNX Runtime wasn't built for {devices}")
+    make_index = partial(DenseIndex.init_vram, devices=ordinals)
+    return Engine(providers, 8, lambda: executor, make_index, TRAVERSALS[traversal])
+
+
+def open_networks(recognizer: Path, engine: Engine) -> list[ort.InferenceSession]:
+    """Load SFace once per device, for all threads to share."""
+    model = onnx.load(recognizer)
+    del model.graph.input[1:]  # the weights are listed as inputs too, and as such never treated as constant
+    for tensor in (model.graph.input[0], model.graph.output[0]):
+        tensor.type.tensor_type.shape.dim[0].dim_value = engine.batch_size
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1  # every photo already has its own thread
+    options.log_severity_level = 3  # it warns that a GPU leaves small steps to the CPU
+    network = model.SerializeToString()
+    return [ort.InferenceSession(network, options, providers=[provider]) for provider in engine.providers]
+
+
+def most_central(faces: NDArray, image: NDArray) -> NDArray:
+    """Pick the most central face, as people in the background may be larger."""
     height, width = image.shape[:2]
     offsets = faces[:, :2] + faces[:, 2:4] / 2 - (width / 2, height / 2)
-    face = faces[np.linalg.norm(offsets, axis=1).argmin()]
-    if features == "embedding":
-        return recognizer.feature(recognizer.alignCrop(image, face))[0]
+    return faces[np.linalg.norm(offsets, axis=1).argmin()]
 
+
+def place_landmarks(face: NDArray) -> NDArray:
+    """Center the landmarks, turn the eyes level, and scale the vector to unit length."""
     # As complex numbers, points move by adding, and turn until the eyes are level by multiplying
     points = face[4:14:2] + 1j * face[5:14:2]
     points -= points.mean()
@@ -99,32 +152,44 @@ def describe(faces: NDArray, image: NDArray, recognizer: cv2.FaceRecognizerSF, f
 
 
 def load_album(
-    photos: Path, detector: Path, recognizer: Path, confidence: float, features: Features, threads: int
+    photos: Path, detector: Path, recognizer: Path, confidence: float, features: Features, engine: Engine, threads: int
 ) -> Album:
-    """Describe the face in every photo, giving each thread its own copy of both models."""
+    """Describe the face in every photo, giving each thread its own copy of the detector."""
     paths = sorted(photos.glob("*/*.jpg"))
     folders, people = np.unique([path.parent.name for path in paths], return_inverse=True)
     has_face = np.zeros(len(paths), dtype=np.bool_)
     vectors = np.zeros((len(paths), DIMENSIONS[features]), dtype=np.float32)
+    aligner = cv2.FaceRecognizerSF.create(str(recognizer), "")
+    networks = open_networks(recognizer, engine)
 
-    def fill(rows: range) -> None:
+    def fill(thread: int) -> None:
         find = cv2.FaceDetectorYN.create(str(detector), "", (250, 250), confidence)
-        embed = cv2.FaceRecognizerSF.create(str(recognizer), "")
-        for row in rows:
-            image = cv2.imread(str(paths[row]))
-            if image is None:
-                raise ValueError(f"Can't read photo {row}")
-            find.setInputSize((image.shape[1], image.shape[0]))
-            succeeded, faces = find.detect(image)
-            if not succeeded:
-                raise ValueError(f"Can't look for faces in photo {row}")
-            if faces is not None:
+        network = networks[thread % len(networks)]
+        crops = np.zeros((engine.batch_size, 112, 112, 3), dtype=np.uint8)
+        for rows in batched(range(thread, len(paths), threads), engine.batch_size):
+            for crop, row in zip(crops, rows, strict=False):
+                image = cv2.imread(str(paths[row]))
+                if image is None:
+                    raise ValueError(f"Can't read photo {row}")
+                find.setInputSize((image.shape[1], image.shape[0]))
+                succeeded, faces = find.detect(image)
+                if not succeeded:
+                    raise ValueError(f"Can't look for faces in photo {row}")
+                if faces is None:
+                    continue
                 has_face[row] = True
-                vectors[row] = describe(faces, image, embed, features)
+                face = most_central(faces, image)
+                if features == "embedding":
+                    crop[:] = aligner.alignCrop(image, face)
+                else:
+                    vectors[row] = place_landmarks(face)
+            if features == "embedding":
+                outputs = network.run(None, {"data": cv2.dnn.blobFromImages(list(crops), swapRB=True)})
+                vectors[list(rows)] = np.asarray(outputs[0])[: len(rows)]
 
     cv2.setNumThreads(1)  # every photo already has its own thread
     with ThreadPoolExecutor(threads) as pool:
-        list(pool.map(fill, (range(first, len(paths), threads) for first in range(threads))))
+        list(pool.map(fill, range(threads)))
     print(f"Found no face in {np.sum(~has_face)} of {len(paths)} photos of {len(folders)} people")
     return Album(folders, people, has_face, vectors)
 
@@ -158,9 +223,7 @@ def score_verification(album: Album, pairs: Path) -> None:
     print_share("Official pairs told apart", folds[np.arange(FOLDS), :, chosen])
 
 
-def score_identification(
-    album: Album, features: Features, photos_per_person: int, device: Device, traversal: Strategy, threads: int
-) -> None:
+def score_identification(album: Album, features: Features, photos_per_person: int, engine: Engine) -> None:
     """Name known people and turn strangers away, counting both kinds of mistakes."""
     counts = np.bincount(album.people)
     last_photos = counts.cumsum() - 1
@@ -169,16 +232,14 @@ def score_identification(
     numbers = counts[album.people] - photos_left
     enrolled = np.flatnonzero((numbers <= photos_per_person) & (photos_left > 0) & album.has_face)
 
-    executor = Executor.for_ram(threads=threads) if device == "cpu" else Executor.for_vram()
-    make_index = {"cpu": DenseIndex.init_ram, "metal": DenseIndex.init_vram}[device]
-    index = make_index(DIMENSIONS[features], METRICS[features], Scalar.F16).on(executor)
+    index = engine.make_index(DIMENSIONS[features], METRICS[features], Scalar.F16).on(engine.start_executor())
     index.insert(album.people[enrolled], album.vectors[enrolled])
 
     def identify(photos: NDArray[np.int64]) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
         """Find the nearest person and how far they are, or nobody at all without a face."""
         people, distances = np.full(len(photos), -1), np.full(len(photos), np.inf)
         found = album.has_face[photos]
-        matches = index.search(album.vectors[photos[found]], 1, traversal=TRAVERSALS[traversal])
+        matches = index.search(album.vectors[photos[found]], 1, traversal=engine.traversal)
         people[found] = keys_to_integers(matches.keys)[:, 0]
         distances[found] = np.asarray(matches.distances)[:, 0]
         return people, distances
@@ -205,16 +266,17 @@ def main(
     confidence: float,
     features: Features,
     photos_per_person: int,
-    device: Device,
+    devices: str,
     traversal: Strategy,
     threads: int,
 ) -> None:
     """Describe all `photos` by their `features`, then score both tests."""
     threads = threads or os.cpu_count() or 1
-    album = load_album(photos, detector, recognizer, confidence, features, threads)
+    engine = open_engine(devices, traversal, threads)
+    album = load_album(photos, detector, recognizer, confidence, features, engine, threads)
     if pairs and features == "embedding":
         score_verification(album, pairs)
-    score_identification(album, features, photos_per_person, device, traversal, threads)
+    score_identification(album, features, photos_per_person, engine)
 
 
 if __name__ == "__main__":
@@ -228,12 +290,11 @@ if __name__ == "__main__":
         "--features", choices=get_args(Features), default="embedding", help="what faces are compared by"
     )
     parser.add_argument("--photos-per-person", type=int, default=1, help="photos to enroll, keeping the last one out")
-    parser.add_argument("--device", choices=get_args(Device), default="cpu", help="where to index and search")
+    parser.add_argument(
+        "--devices", default="cpu", help="where to embed and search: cpu, or GPUs like metal:0 or cuda:0,cuda:1"
+    )
     parser.add_argument(
         "--traversal", choices=get_args(Strategy), default="scan", help="how to find the nearest person"
     )
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
-    arguments = parser.parse_args()
-    if arguments.device == "metal" and arguments.traversal == "scan":
-        parser.error("Metal can't scan yet, so add --traversal walk")
-    main(**vars(arguments))
+    main(**vars(parser.parse_args()))

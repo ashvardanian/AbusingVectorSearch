@@ -19,10 +19,10 @@ Unseen strangers accepted as somebody         39 of  2034    1.92%
 This is vector search in its most ordinary form: one vector per photo, and a built-in distance.
 What it adds is a way to say "nobody".
 
-- __OpenCV__ runs two small neural networks.
-  YuNet finds the face and 5 landmarks on it: the eyes, the tip of the nose and the corners of the mouth.
+- __OpenCV__ finds the face with YuNet, a small neural network, and 5 landmarks on it: the eyes, the tip of the nose and the corners of the mouth.
   Those landmarks are only used to turn and scale the face into a standard position.
-  SFace then describes the aligned face with 128 numbers, called an embedding, trained to be similar for photos of one person.
+- __ONNX Runtime__ runs SFace, a larger network, on the CPU or in batches on a GPU.
+  It describes the aligned face with 128 numbers, called an embedding, trained to be similar for photos of one person.
 - __USearch__ stores one embedding per enrolled photo in 16-bit `f16` numbers, with the person as the key.
   It compares a new face to every enrolled one by default, as a wrong name may cost more than a slow answer.
   With `--traversal walk` it follows a graph of similar faces instead, and visits only a few of them.
@@ -61,7 +61,7 @@ People with one photo play the strangers, and everyone else is looked up by thei
   Where they sit probably says more about the pose than the person, so the embedding does nearly all the work.
 - __The embeddings__ tell the official pairs apart about as well as SFace's authors published.
 
-Finding and embedding the faces takes minutes, and all the searches together take a fraction of a second.
+Finding and embedding the faces takes nearly all of the time, and all the searches together a fraction of a second.
 With so few people, comparing a face to every enrolled one is even faster than walking the graph, and never misses the nearest one.
 That stayed true with all 13,233 photos enrolled, on 4 threads or the GPU of a busy Apple M5 Pro:
 
@@ -109,17 +109,22 @@ uv run faces.py --photos-per-person 2
 uv run faces.py --features landmarks
 ```
 
-Add `--traversal walk` to search by the graph, which is also the only way to search on an Apple GPU:
+Add `--traversal walk` to search by the graph, which is also the only way to search on an Apple GPU.
+`--devices` moves both SFace and the search there:
 
 ```sh
-uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all faces.py --device metal --traversal walk
+uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all \
+  faces.py --devices metal:0 --traversal walk
 ```
+
+`--devices cuda:0,cuda:1` spreads both over Nvidia GPUs, but wasn't tested yet.
+It needs `onnxruntime-gpu` in place of `onnxruntime` in `pyproject.toml`, and USearch built with `USEARCH_CUDA_ARCH=all`.
 
 Face embeddings are biometric data, which many laws protect, so a real use needs the consent of the people in it.
 
 ## In C++
 
-The C++23 version has the same flags except `--device`, as it only runs on the CPU for now, and prints the same scores.
+The C++23 version has the same flags except `--devices`, as it only runs on the CPU for now, and prints the same scores.
 ForkUnion hands out the photos to threads, each with its own copy of both models.
 That was faster than giving SFace large batches and letting OpenCV split the work.
 
