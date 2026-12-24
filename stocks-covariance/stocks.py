@@ -104,7 +104,7 @@ class PriceHistory(NamedTuple):
 def count_pattern_matches(texts: pd.Series, pattern: str) -> NDArray[np.uintp]:
     """Count the matches of a pattern in every text."""
     counts = np.empty(len(texts), dtype=np.uintp)
-    sz.RegexEngine(sz.Strings([pattern])).counts(sz.Strings(texts.tolist()), counts)
+    sz.RegexEngine(sz.Strings([pattern])).counts(sz.Strings(texts.to_numpy()), counts)
     return counts
 
 
@@ -182,20 +182,19 @@ def fill_returns_without_market(prices: NDArray[np.float32], end: int, rows: NDA
     normalize_rows(rows)
 
 
-def round_to_bf16(rows: NDArray[np.float32]) -> nk.Tensor:
+def round_to_bf16(rows: NDArray[np.float32], rounded: nk.Tensor) -> nk.Tensor:
     """Round every number to `bfloat16`."""
-    return nk.astype(rows, nk.bfloat16)
+    return nk.astype(rows, nk.bfloat16, out=rounded)
 
 
-def rank_days_by_return(rows: NDArray[np.float32]) -> nk.Tensor:
+def rank_days_by_return(rows: NDArray[np.float32], ranks: nk.Tensor) -> nk.Tensor:
     """Number the days of every row from its worst to its best, so that inner products follow rank correlation."""
-    ranks = nk.empty(rows.shape, dtype="int8")
     days = np.argsort(rows, axis=1, stable=True)
     np.put_along_axis(np.asarray(ranks), days, np.arange(-128, 128, dtype=np.int8)[None], axis=1)
     return ranks
 
 
-PRICE_VIEWS: dict[str, tuple[Callable[..., None], Callable[[NDArray[np.float32]], nk.Tensor], Scalar]] = {
+PRICE_VIEWS: dict[str, tuple[Callable[..., None], Callable[[NDArray[np.float32], nk.Tensor], nk.Tensor], Scalar]] = {
     "Covariance of prices": (fill_centered_prices, round_to_bf16, Scalar.BF16),
     "Correlation of returns": (fill_normalized_returns, round_to_bf16, Scalar.BF16),
     "Correlation without the market": (fill_returns_without_market, round_to_bf16, Scalar.BF16),
@@ -263,9 +262,12 @@ def find_neighbors_with_usearch(
 def find_neighbors_with_numkong(rows: nk.Tensor, queries: nk.Tensor, threads: int) -> NDArray[np.intp]:
     """Find the closest rows to every query, except for the row with the same number, by multiplying all pairs."""
     packed = nk.dots_pack(rows)
+    products = nk.empty((QUERIES_PER_BLOCK, len(rows)), dtype="int32" if rows.dtype == "int8" else "float32")
     neighbors = np.empty((len(queries), NEIGHBORS_PER_QUERY + 1), dtype=np.intp)
     for begin in range(0, len(queries), QUERIES_PER_BLOCK):
-        products = nk.dots_packed(queries[begin : begin + QUERIES_PER_BLOCK], packed, threads=threads)
+        block = queries[begin : begin + QUERIES_PER_BLOCK]
+        products.resize(len(block), len(rows))
+        nk.dots_packed(block, packed, threads=threads, out=products)
         closest = np.argpartition(products, -NEIGHBORS_PER_QUERY - 1, axis=1)[:, -NEIGHBORS_PER_QUERY - 1 :]
         # The partition puts the weakest match first, but `drop_query_itself` expects it last
         neighbors[begin : begin + QUERIES_PER_BLOCK] = closest[:, ::-1]
@@ -295,10 +297,11 @@ def compare_price_views(history: PriceHistory, setup: DeviceSetup) -> tuple[nk.T
     print(f"{'Random pairs':<34}{chance:>10.1%}{chance:>10.1%}")
     rows = np.empty((count, WINDOW_DAYS), dtype=np.float32)
     arena = Arena(setup.executor)
-    stored, index = nk.empty((0, WINDOW_DAYS), dtype="int8"), setup.make_index(Scalar.I8)
+    matrices = {Scalar.BF16: nk.empty(rows.shape, dtype="bfloat16"), Scalar.I8: nk.empty(rows.shape, dtype="int8")}
+    stored, index = matrices[Scalar.I8], setup.make_index(Scalar.I8)
     for name, (fill, store, scalar) in PRICE_VIEWS.items():
         fill(history.prices, history.prices.shape[1], rows)
-        stored = store(rows)
+        stored = store(rows, matrices[scalar])
         index = index_stocks(stored, scalar, setup)
         approximate = find_neighbors_with_usearch(index, setup, arena, stored)
         # Idle threads would otherwise spin
@@ -318,16 +321,17 @@ def compare_trading_delays(
     next_end, end = prices.shape[1], prices.shape[1] - WINDOW_DAYS
     rows = np.empty((len(prices), WINDOW_DAYS), dtype=np.float32)
     fill_returns_without_market(prices, end, rows)
-    followers = rank_days_by_return(rows)
+    followers, ranks, next_ranks = (nk.empty(rows.shape, dtype="int8") for _ in range(3))
+    rank_days_by_return(rows, followers)
     # Without a delay, both years are already ranked
     leaders, next_leaders = followers, next_followers
     print(f"\n{'Rank correlation of 10 best matches':<36}{'That year':>10}{'Next year':>10}")
     for delay in range(max_delay_days + 1):
         if delay:
             fill_returns_without_market(prices, end - delay, rows)
-            leaders = rank_days_by_return(rows)
+            leaders = rank_days_by_return(rows, ranks)
             fill_returns_without_market(prices, next_end - delay, rows)
-            next_leaders = rank_days_by_return(rows)
+            next_leaders = rank_days_by_return(rows, next_ranks)
         neighbors = find_neighbors_with_numkong(followers, leaders, threads)
         found = average_rank_correlation(leaders, followers, neighbors)
         kept = average_rank_correlation(next_leaders, next_followers, neighbors)

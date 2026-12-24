@@ -205,6 +205,9 @@ typedef struct averaging_t {
     /** One for every thread. */
     usearch_arena_t* arenas;
 
+    /** One row of @c columns numbers for every thread. */
+    double** sums;
+
     /** One row of @c columns numbers for every row of A. */
     float* averages;
 
@@ -226,8 +229,9 @@ static void average_rows(fu_lambda_context_t context, size_t row, size_t thread,
 
     double largest = -HUGE_VAL, total = 0;
     size_t rows_read = 0;
-    double* const sums = allocate_zeros(columns, sizeof(double));
+    double* const sums = averaging->sums[thread];
     usearch_outcome_t outcome = {0};
+    for (size_t column = 0; column != columns; ++column) sums[column] = 0;
     for (size_t entry = 0; entry != entries; ++entry) largest = fmax(largest, products[entry]);
     for (size_t entry = 0; entry != entries; ++entry) {
         double const weight = exp(softmax_sharpness_k * (products[entry] - largest));
@@ -247,7 +251,6 @@ static void average_rows(fu_lambda_context_t context, size_t row, size_t thread,
     }
     for (size_t column = 0; column != columns; ++column)
         averaging->averages[row * columns + column] = (float)(sums[column] / total);
-    free(sums);
     averaging->rows_read[row] = rows_read;
     averaging->outcomes[row] = outcome;
 }
@@ -258,9 +261,11 @@ static void average_on_threads(averaging_t* averaging, size_t rows, size_t threa
     fu_pool_t pool;
     usearch_outcome_t outcome = {0};
     averaging->arenas = allocate_zeros(threads, sizeof(usearch_arena_t));
+    averaging->sums = allocate_zeros(threads, sizeof(double*));
     for (size_t thread = 0; thread != threads; ++thread) {
         usearch_arena_init(&(usearch_arena_init_t) {.arena = &averaging->arenas[thread], .outcome = &outcome});
         check(&outcome);
+        averaging->sums[thread] = allocate_zeros(averaging->columns, sizeof(double));
     }
     check_threads(fu_topology_new(&topology));
     check_threads(fu_pool_new("averages", fu_capabilities_all_k, &pool));
@@ -269,8 +274,9 @@ static void average_on_threads(averaging_t* averaging, size_t rows, size_t threa
     fu_pool_delete(pool);
     fu_topology_delete(topology);
     for (size_t row = 0; row != rows; ++row) check(&averaging->outcomes[row]);
-    for (size_t thread = 0; thread != threads; ++thread) usearch_arena_free(averaging->arenas[thread]);
-    free(averaging->arenas);
+    for (size_t thread = 0; thread != threads; ++thread)
+        usearch_arena_free(averaging->arenas[thread]), free(averaging->sums[thread]);
+    free(averaging->arenas), free(averaging->sums);
 }
 
 static void multiply(char const* matrix_path, size_t rows, usearch_scalar_t scalar, char const* index_path,

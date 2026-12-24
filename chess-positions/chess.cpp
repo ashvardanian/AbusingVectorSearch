@@ -100,7 +100,7 @@
 #include <numkong/types.hpp>       // `nk::u32_t`, `nk::f32_t`, `nk::f64_t`
 #include <numkong/vector.hpp>      // `nk::enumerate`, `nk::vector`
 #include <smashtable/basic_vector.hpp>          // `st::vector`
-#include <stringzilla/find.hpp>                 // `sz::split`
+#include <stringzilla/find.hpp>                 // `sz::partition`, `sz::split`
 #include <stringzilla/string.hpp>               // `sz::string_view_t`
 #include <usearch/basic/ram_index.hpp>          // `us::basic::ram_index`
 #include <usearch/utilities/blocking_files.hpp> // `us::util::mapped_file_t`
@@ -377,8 +377,10 @@ struct columns_t {
 columns_t columns_of(sz::string_view_t line) noexcept {
     std::array<sz::string_view_t, 9> all;
     std::size_t filled = 0;
-    for (sz::string_view_t const column : sz::split(line, ","))
-        if (filled != all.size()) all[filled++] = column;
+    for (sz::string_view_t const column : sz::split(line, ",")) {
+        if (filled == all.size()) break;
+        all[filled++] = column;
+    }
     return {.id = all[0], .position = all[1], .moves = all[2], .themes = all[7], .game_link = all[8]};
 }
 
@@ -393,7 +395,7 @@ sz::string_view_t game_of(puzzle_t const& puzzle) noexcept {
 /** The position to solve, which the file stores before the mistake of the opponent. */
 board_t board_of(puzzle_t const& puzzle) noexcept {
     columns_t const columns = columns_of(puzzle.line);
-    return judge(decode(*sz::split(columns.position, " ").begin(), *sz::split(columns.moves, " ").begin()));
+    return judge(decode(sz::partition(columns.position, " ").before, sz::partition(columns.moves, " ").before));
 }
 
 /** The @p bytes of a file as characters. */
@@ -412,10 +414,11 @@ st::vector<puzzle_t> load_puzzles(sz::string_view_t text, std::size_t count, std
         if (line.data() == text.data()) continue;
         if (puzzles.size() == count + queries || line.empty()) break;
         columns_t const columns = columns_of(line);
-        if ((*sz::split(columns.moves, " ").begin()).size() < 4)
+        if (sz::partition(columns.moves, " ").before.size() < 4)
             throw std::runtime_error(std::format("Expected a puzzle, not: {}", std::string_view {line}));
         u64_t const tactics = parse_tactics(columns.themes, known);
-        if (puzzles.size() < count || tactics) require(puzzles.push_back({line, tactics}), "keep a puzzle");
+        if (puzzles.size() >= count && !tactics) continue;
+        require(puzzles.push_back({line, tactics}), "keep a puzzle");
     }
     if (puzzles.size() != count + queries) throw std::invalid_argument("The file has too few puzzles");
     return puzzles;

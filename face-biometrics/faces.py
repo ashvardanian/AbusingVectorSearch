@@ -34,7 +34,7 @@ Date: December 23, 2026
 
 import os
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from itertools import batched
@@ -46,6 +46,7 @@ import numkong as nk
 import numpy as np
 import onnx
 import onnxruntime as ort
+import stringzilla as sz
 from numpy.typing import NDArray
 from usearch import Arena, DenseIndex, DenseMetric, Error, Executor, GPUVendor, Scalar, Traversal
 from usearch.keys import keys_to_integers
@@ -180,7 +181,7 @@ def load_photo_album(
     def describe_batches(thread: int) -> None:
         face_detector = cv2.FaceDetectorYN.create(str(detector), "", (250, 250), confidence)
         session = sessions[thread % len(sessions)]
-        crops = np.zeros((setup.batch_size, 112, 112, 3), dtype=np.uint8)
+        crops = np.zeros((setup.batch_size, 3, 112, 112), dtype=np.float32)
         for rows in batched(range(thread, len(paths), threads), setup.batch_size):
             for crop, row in zip(crops, rows, strict=False):
                 image = cv2.imread(str(paths[row]))
@@ -195,12 +196,12 @@ def load_photo_album(
                 has_face[row] = True
                 face = pick_most_central_face(faces, image)
                 if features == "embedding":
-                    crop[:] = aligner.alignCrop(image, face)
+                    crop[::-1] = aligner.alignCrop(image, face).transpose(2, 0, 1)  # from BGR to RGB
                 else:
                     vectors[row] = normalize_landmarks(face)
             if features == "embedding":
-                outputs = session.run(None, {"data": cv2.dnn.blobFromImages(list(crops), swapRB=True)})
-                vectors[list(rows)] = np.asarray(outputs[0])[: len(rows)]
+                outputs = session.run(None, {"data": crops})
+                vectors[rows[0] : rows[-1] + 1 : threads] = np.asarray(outputs[0])[: len(rows)]
 
     cv2.setNumThreads(1)  # every photo already has its own thread
     with ThreadPoolExecutor(threads) as pool:
@@ -216,18 +217,26 @@ def print_share(what: str, hits: NDArray[np.bool_]) -> None:
 
 def score_verification(album: PhotoAlbum, pairs: Path) -> None:
     """Tell whether two photos show one person, for the 6,000 official pairs."""
-    first_photos = np.searchsorted(album.people, np.arange(len(album.folders)))
+    starts = np.searchsorted(album.people, np.arange(len(album.folders)))
+    first_photos = dict(zip(map(sz.hash, album.folders), starts, strict=True))
 
-    def locate_photo(folder: str, number: str) -> int:
-        return first_photos[np.searchsorted(album.folders, folder)] + int(number) - 1
+    def locate_photo(folder: sz.String, number: sz.String) -> int:
+        # Python reads StringZilla's digits in place, but the type hints don't say so
+        return first_photos[sz.hash(folder)] + int(number) - 1  # pyright: ignore[reportArgumentType]
 
-    # After a header, "folder 1 2" is one person, and "folder 1 other 2" is two
-    lines = [line.split("\t") for line in pairs.read_text().splitlines()[1:]]
-    same = np.array([len(line) == 3 for line in lines])
-    first = np.array([locate_photo(line[0], line[1]) for line in lines])
-    second = np.array([locate_photo(line[-2] if len(line) == 4 else line[0], line[-1]) for line in lines])
+    def read_pairs() -> Iterator[tuple[int, int, bool]]:
+        lines = sz.String(sz.File(str(pairs))).split_iter("\n", skip_empty=True)
+        next(lines)
+        # After a header, "folder 1 2" is one person, and "folder 1 other 2" is two
+        for line in lines:
+            folder, number, *other, other_number = line.split_iter("\t")
+            yield locate_photo(folder, number), locate_photo(other[0] if other else folder, other_number), not other
 
-    distances = np.empty(len(lines), dtype=np.float64)
+    pair_type = [("first", np.intp), ("second", np.intp), ("same", np.bool_)]
+    photo_pairs = np.fromiter(read_pairs(), dtype=pair_type)
+    first, second, same = (photo_pairs[name] for name in ("first", "second", "same"))
+
+    distances = np.empty(len(photo_pairs), dtype=np.float64)
     nk.angular(album.vectors[first], album.vectors[second], out=distances)
     distances[~(album.has_face[first] & album.has_face[second])] = np.inf
     thresholds = 1 - np.arange(1000) / 1000

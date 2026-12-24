@@ -146,21 +146,13 @@ func encodeWordsAsBits(text string) []byte {
 		// Separators that aren't spaces are words of one byte
 		word := text[:max(length, 1)]
 		text = text[len(word):]
-		if !strings.Contains(spaceCharacters, word) {
-			bit := sz.Hash(word, 0) % bitsPerLine
-			bits[bit/8] |= 1 << (bit % 8)
+		if strings.Contains(spaceCharacters, word) {
+			continue
 		}
+		bit := sz.Hash(word, 0) % bitsPerLine
+		bits[bit/8] |= 1 << (bit % 8)
 	}
 	return bits
-}
-
-// bitsForUSearch copies bits into the type by which USearch tells them from numbers of one byte.
-func bitsForUSearch(bits []byte) us.RowsView {
-	row := make([]us.U1x8Scalar, len(bits))
-	for position, eight := range bits {
-		row[position] = us.U1x8Scalar(eight)
-	}
-	return us.RowsOf(row, bitsPerLine)
 }
 
 // openGraphWalk keeps the bits in a USearch graph, which many lines of one group enter under the
@@ -178,8 +170,16 @@ func openGraphWalk() (lineMemory, error) {
 	if err != nil {
 		return lineMemory{}, errors.Join(err, index.Close())
 	}
+	// USearch tells bits from numbers of one byte by this type, and copies the row when inserting it
+	row := make([]us.U1x8Scalar, bitsPerLine/8)
+	refillRow := func(bits []byte) us.RowsView {
+		for position, eight := range bits {
+			row[position] = us.U1x8Scalar(eight)
+		}
+		return us.RowsOf(row, bitsPerLine)
+	}
 	closest := func(bits []byte) (int, float64, error) {
-		matches, err := index.Search(bitsForUSearch(bits), 1, arena, nil)
+		matches, err := index.Search(refillRow(bits), 1, arena, nil)
 		if err != nil {
 			return 0, 1, err
 		}
@@ -194,7 +194,7 @@ func openGraphWalk() (lineMemory, error) {
 		return int(number), distances[0], nil
 	}
 	insert := func(bits []byte, group int) error {
-		return index.Insert([]us.Key{us.KeyFromUint64(uint64(group))}, bitsForUSearch(bits), nil)
+		return index.Insert([]us.Key{us.KeyFromUint64(uint64(group))}, refillRow(bits), nil)
 	}
 	return lineMemory{closest, insert, func() error { return errors.Join(arena.Close(), index.Close()) }}, nil
 }
@@ -203,17 +203,17 @@ func openGraphWalk() (lineMemory, error) {
 func openExactScan() lineMemory {
 	var rows []byte
 	var groups []int
+	var distances []float32 // Reused by every line, with one per row
 	closest := func(bits []byte) (int, float64, error) {
 		if len(groups) == 0 {
 			return 0, 1, nil
 		}
-		distances := make([]float32, len(groups))
 		nk.JaccardsPackedU1(rows, nk.NewDotsPackedMatrixU1(bits, 1, bitsPerLine), distances, len(groups))
 		smallest := slices.Min(distances)
 		return groups[slices.Index(distances, smallest)], float64(smallest), nil
 	}
 	insert := func(bits []byte, group int) error {
-		rows, groups = append(rows, bits...), append(groups, group)
+		rows, groups, distances = append(rows, bits...), append(groups, group), append(distances, 0)
 		return nil
 	}
 	return lineMemory{closest, insert, func() error { return nil }}

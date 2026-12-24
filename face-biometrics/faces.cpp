@@ -51,7 +51,7 @@
 #include <limits>       // `std::numeric_limits`
 #include <memory>       // `std::unique_ptr`
 #include <print>        // `std::println`
-#include <ranges>       // `std::views::iota`, `std::views::transform`
+#include <ranges>       // `std::views::chunk_by`, `std::views::iota`, `std::views::transform`
 #include <span>         // `std::span`
 #include <stdexcept>    // `std::runtime_error`, `std::invalid_argument`
 #include <string>       // `std::string`
@@ -347,27 +347,25 @@ void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::Session
 
 #pragma region Description
 
-/** The name of the folder a photo is in. */
-[[nodiscard]] std::string folder_of_photo(fs::path const& photo) noexcept(false) {
-    return photo.parent_path().filename().string();
-}
-
 /** Finds the photos of every person, numbering people by the position of their folder. */
 [[nodiscard]] photo_album_t list_photos(fs::path const& root, face_features_t features,
                                         std::size_t batch_size) noexcept(false) {
     photo_album_t album;
     for (fs::directory_entry const& entry :
-         fs::recursive_directory_iterator(root, fs::directory_options::follow_directory_symlink))
-        if (entry.path().extension() == ".jpg")
-            require(album.photos.push_back(fs::path {entry.path()}), "Out of memory");
+         fs::recursive_directory_iterator(root, fs::directory_options::follow_directory_symlink)) {
+        if (entry.path().extension() != ".jpg") continue;
+        require(album.photos.push_back(fs::path {entry.path()}), "Out of memory");
+    }
     std::ranges::sort(album.photos);
 
-    for (auto const [photo, path] : nk::enumerate(album.photos)) {
-        std::string const folder = folder_of_photo(path);
-        if (album.people.empty() || album.people.back().folder != folder)
-            require(album.people.push_back({.folder = folder, .first_photo = photo}), "Out of memory");
-        ++album.people.back().photos_count;
-    }
+    auto const in_one_folder = [](fs::path const& first, fs::path const& second) noexcept(false) {
+        return first.parent_path() == second.parent_path();
+    };
+    for (auto const photos : album.photos | std::views::chunk_by(in_one_folder))
+        require(album.people.push_back({.folder = photos.front().parent_path().filename().string(),
+                                        .first_photo = static_cast<std::size_t>(photos.data() - album.photos.data()),
+                                        .photos_count = photos.size()}),
+                "Out of memory");
 
     std::size_t const rows = fu::round_up_to_multiple(album.photos.size(), batch_size);
     auto [vectors, status] = nk::matrix<nk::f32_t>::zeros({rows, feature_dimensions(features)});
@@ -477,7 +475,7 @@ void describe_photos(photo_album_t& album, face_features_t features, device_setu
 [[nodiscard]] std::size_t enroll_people(device_setup_t const& setup, photo_album_t const& album,
                                         std::size_t photos_per_person) noexcept(false) {
     st::vector<usearch_key_t> keys;
-    auto [vectors, status] = nk::matrix<nk::f32_t>::zeros({album.photos.size(), album.vectors.extent(1)});
+    auto [vectors, status] = nk::matrix<nk::f32_t>::uninitialized({album.photos.size(), album.vectors.extent(1)});
     require(status, "Out of memory");
     for (auto const [number, person] : nk::enumerate(album.people)) {
         std::size_t const count = (std::min)(photos_per_person, person.photos_count - 1);

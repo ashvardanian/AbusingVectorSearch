@@ -196,22 +196,24 @@ contains
         type(usearch_outcome_t), target :: outcome
         type(usearch_rows_view_t), target :: row
         real(real32), pointer :: values(:)
-        real(real64) :: sums(size(average))
-        real(real64), allocatable :: weights(:)
+        real(real64) :: sums(size(average)), weight, total, largest
         integer :: entry
-        weights = exp(softmax_sharpness_k * (products - maxval(products)))
         sums = 0
+        total = 0
+        largest = maxval(products)
         do entry = 1, size(products)
-            if (weights(entry) < min_relative_weight_k) cycle
+            weight = exp(softmax_sharpness_k * (products(entry) - largest))
+            if (weight < min_relative_weight_k) cycle
             call usearch_dense_get(usearch_dense_get_t( &
                 index=index, outcome=c_loc(outcome), key=keys(entry), &
                 vectors=c_loc(row), arena=arena, outputs_scalar=usearch_scalar_f32_k))
             call check(outcome)
             call c_f_pointer(row%data, values, [size(average)])
-            sums = sums + weights(entry) * values
+            sums = sums + weight * values
+            total = total + weight
             rows_read = rows_read + 1
         end do
-        average = real(sums / sum(weights, weights >= min_relative_weight_k), real32)
+        average = real(sums / total, real32)
     end subroutine average_rows
 
     subroutine multiply(matrix_path, rows, scalar, index_path, result_path)

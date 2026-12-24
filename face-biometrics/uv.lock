@@ -17,6 +17,7 @@ dependencies = [
     { name = "onnx" },
     { name = "onnxruntime" },
     { name = "opencv-python-headless" },
+    { name = "stringzilla" },
     { name = "usearch" },
 ]
 
@@ -27,6 +28,7 @@ requires-dist = [
     { name = "onnx", specifier = ">=1.24,<2" },
     { name = "onnxruntime", specifier = ">=1.32,<2" },
     { name = "opencv-python-headless", specifier = ">=5.1,<6" },
+    { name = "stringzilla", git = "https://github.com/ashvardanian/StringZilla?rev=b5bc7824a3d7bc997c4aaf16930657fea5d06918" },
     { name = "usearch", git = "https://github.com/unum-cloud/USearch?rev=1f1b957281b13b7859bf2ea44f55a82ef25f9586" },
 ]
 
@@ -226,6 +228,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/42/58/ad17a11e101083565f338e9d21aa31bff4a10a81cbfec25f3dc6153bee11/protobuf-7.37.1-cp310-abi3-win_amd64.whl", hash = "sha256:95e9203bdda228df098d4edee78602d00d31939189cddebd488e2c3990834cc8", size = 473735, upload-time = "2026-12-18T21:01:33.124Z" },
     { url = "https://files.pythonhosted.org/packages/f3/bc/b6e53029e29a62f5c1d0390027f4e05232454fa94a4dc888e99aaa7d78ae/protobuf-7.37.1-py3-none-any.whl", hash = "sha256:4bd055200f6efc2ce1a7bdfc73c9849092b2c12b3a3f6be4d39cc1d1c4a7331d", size = 181457, upload-time = "2026-12-18T21:01:34.288Z" },
 ]
+
+[[package]]
+name = "stringzilla"
+version = "6.0.0rc1"
+source = { git = "https://github.com/ashvardanian/StringZilla?rev=b5bc7824a3d7bc997c4aaf16930657fea5d06918#b5bc7824a3d7bc997c4aaf16930657fea5d06918" }
 
 [[package]]
 name = "usearch"

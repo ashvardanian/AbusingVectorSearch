@@ -209,17 +209,22 @@ def index_words(texts: pa.Array, setup: DeviceSetup) -> PostSearch:
     def rank_posts(quote: sz.String, wanted: int) -> ClosestPosts:
         # Each word keeps the space before it, so "age" doesn't match inside "page"
         words = quote.rsplit(" ", keepseparator=True, skip_empty=True)
-        weights = np.array([log1p(len(folded) / (1 + uses[word])) for word in words], dtype=np.float32)
+        rarities = (log1p(len(folded) / (1 + uses[word])) for word in words)
+        weights = np.fromiter(rarities, dtype=np.float32, count=len(words))
         scores = np.empty(len(folded), dtype=np.float32)
         sz.SubstringsEngine(words).bm25_scores(folded, weights, scores, average_document_length=average_length)
-        closest = np.argsort(-scores)[:wanted]
+        closest = np.argpartition(scores, -wanted)[-wanted:]
+        closest = closest[np.argsort(-scores[closest])]
         # A short post can score above the sum of the weights, but nothing beats a full match
         return ClosestPosts(closest, 1 - np.minimum(scores[closest] / weights.sum(), 1))
 
     def search(quotes: pa.Array, wanted: int) -> ClosestPosts:
+        wanted = min(wanted, len(folded))
+        ranking_type = np.dtype([("rows", np.intp, wanted), ("distances", np.float32, wanted)])
         with ThreadPoolExecutor(setup.threads or None) as pool:
-            rows, distances = zip(*pool.map(partial(rank_posts, wanted=wanted), fold_case(quotes)), strict=True)
-        return ClosestPosts(np.stack(rows), np.stack(distances))
+            rankings = pool.map(partial(rank_posts, wanted=wanted), fold_case(quotes))
+            found = np.fromiter(rankings, dtype=ranking_type, count=len(quotes))
+        return ClosestPosts(found["rows"], found["distances"])
 
     return search
 

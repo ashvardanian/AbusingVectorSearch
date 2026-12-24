@@ -232,7 +232,7 @@ def walk_graph(
         return merge_tiles([sum_weighted_rows(products[None, entries].copy(), visited, sharpness)])[0]
 
     with ThreadPoolExecutor(threads) as pool:
-        averages = np.array(list(pool.map(average_visited, range(a.shape[0]))))
+        averages = np.fromiter(pool.map(average_visited, range(a.shape[0])), dtype=(np.float64, a.shape[1]))
     bytes_for_c = sum(np.asarray(part).nbytes for part in (c.offsets, c.keys, c.scores))
     return SoftmaxProduct(averages, len(columns) / a.shape[0], bytes_for_c)
 

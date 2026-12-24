@@ -237,7 +237,7 @@ def mark_related_targets(
     pairs = index.within(pad_to_observations(eyes), metres=metres, relation=relation, traversal=traversal)
     found = np.zeros((len(eyes), index.describe().size), dtype=np.bool_)
     rows = np.repeat(np.arange(len(eyes)), np.diff(np.asarray(pairs.offsets).astype(np.intp)))
-    found[rows, keys_to_integers(np.asarray(pairs.keys)).astype(np.intp)] = True
+    found[rows, keys_to_integers(pairs.keys)] = True
     return found
 
 

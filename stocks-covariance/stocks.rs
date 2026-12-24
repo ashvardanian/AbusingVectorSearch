@@ -139,10 +139,11 @@ fn list_priced_tickers(stocks: &Path) -> AnyResult<HashSet<String>> {
     let mut tickers = HashSet::new();
     for entry in std::fs::read_dir(stocks).map_err(|error| format!("{}: {error}", stocks.display()))? {
         let mut name = entry?.file_name().into_string().map_err(|name| format!("Not UTF-8: {}", name.display()))?;
-        if name.ends_with(".csv") {
-            name.truncate(name.len() - ".csv".len());
-            tickers.insert(name);
+        if !name.ends_with(".csv") {
+            continue;
         }
+        name.truncate(name.len() - ".csv".len());
+        tickers.insert(name);
     }
     Ok(tickers)
 }
@@ -192,21 +193,19 @@ fn load_companies(equities: &Path, stocks: &Path) -> AnyResult<Vec<Company>> {
     let mut record = csv::ByteRecord::new();
     while table.read_byte_record(&mut record)? {
         let Some(ticker) = tickers.take(str::from_utf8(&record[symbol])?) else { continue };
-        if !record[industry].is_empty() {
-            companies.push(Company { ticker, industry: sz::hash(&record[industry]) });
-            names.push(&record[name]);
-            summaries.push(&record[summary]);
+        if record[industry].is_empty() {
+            continue;
         }
+        companies.push(Company { ticker, industry: sz::hash(&record[industry]) });
+        names.push(&record[name]);
+        summaries.push(&record[summary]);
     }
 
-    let funds = names
-        .count_pattern_matches(FUND_NAME_PATTERN)?
-        .into_iter()
-        .zip(summaries.count_pattern_matches(FUND_SUMMARY_PATTERN)?);
+    let in_names = names.count_pattern_matches(FUND_NAME_PATTERN)?;
+    let in_summaries = summaries.count_pattern_matches(FUND_SUMMARY_PATTERN)?;
     let mut order = vec![0; companies.len()];
     sz::argsort_by(&companies, |company| company.ticker.as_bytes(), &mut order, sz::ArgsortOptions::default())?;
-    let is_fund: Vec<bool> = funds.map(|counts| counts != (0, 0)).collect();
-    order.retain(|row| !is_fund[*row]);
+    order.retain(|row| in_names[*row] == 0 && in_summaries[*row] == 0);
     Ok(order.into_iter().map(|row| std::mem::take(&mut companies[row])).collect())
 }
 
@@ -237,7 +236,7 @@ fn is_price_moving(row: &[f32]) -> bool {
 fn load_price_history(
     stocks: &Path,
     calendar: &[&[u8]],
-    companies: Vec<Company>,
+    mut companies: Vec<Company>,
     pool: &mut fu::ThreadPool,
 ) -> AnyResult<PriceHistory> {
     let days = calendar.len();
@@ -249,16 +248,18 @@ fn load_price_history(
         fill_closes_on_calendar(&text, calendar, row)
     })??;
 
-    let mut listed = Vec::with_capacity(companies.len());
-    for (row, company) in companies.into_iter().enumerate() {
-        let row = row * days..(row + 1) * days;
-        if is_price_moving(&prices.as_slice()[row.clone()]) {
-            prices.as_mut_slice().copy_within(row, listed.len() * days);
-            listed.push(company);
+    let mut listed = 0;
+    for row in 0..companies.len() {
+        if !prices.row(row).is_some_and(is_price_moving) {
+            continue;
         }
+        prices.as_mut_slice().copy_within(row * days..(row + 1) * days, listed * days);
+        companies.swap(listed, row);
+        listed += 1;
     }
-    prices.resize(&[listed.len(), days])?;
-    Ok(PriceHistory { companies: listed, prices })
+    companies.truncate(listed);
+    prices.resize(&[listed, days])?;
+    Ok(PriceHistory { companies, prices })
 }
 
 /// Fills every row of a matrix from the same row of another one.
@@ -348,11 +349,10 @@ struct DeviceSetup {
 
 /// Splits names like `cuda:0,cuda:1` into the vendor they share and the numbers of its GPUs.
 fn parse_gpus(devices: &str) -> Option<(us::GPUVendor, Vec<i32>)> {
+    let (shared, vendor) = GPU_VENDORS_BY_PREFIX.into_iter().find(|(prefix, _)| devices.starts_with(prefix))?;
     let names = devices.split(',').map(|name| name.split_once(':').unwrap_or((name, "0")));
-    let (prefixes, numbers): (Vec<&str>, Vec<&str>) = names.unzip();
-    let (_, vendor) = GPU_VENDORS_BY_PREFIX.into_iter().find(|(prefix, _)| *prefix == prefixes[0])?;
-    let ordinals = numbers.iter().map(|number| number.parse().ok()).collect::<Option<Vec<i32>>>()?;
-    prefixes.iter().all(|prefix| *prefix == prefixes[0]).then_some((vendor, ordinals))
+    let ordinals = names.map(|(prefix, number)| number.parse().ok().filter(|_| prefix == shared));
+    Some((vendor, ordinals.collect::<Option<_>>()?))
 }
 
 /// Starts CPU threads, or opens GPUs of one vendor by names like `cuda:0,cuda:1`.
@@ -501,13 +501,10 @@ fn average_rank_correlation(
     neighbors: &[[usize; NEIGHBORS_PER_QUERY]],
 ) -> AnyResult<f64> {
     let ((leaders, _), (followers, _)) = (leaders.as_slice().as_chunks(), followers.as_slice().as_chunks());
-    let mut total = 0.0;
-    for (leader, matched) in leaders.iter().zip(neighbors) {
-        for follower in matched {
-            total += measure_rank_correlation(leader, &followers[*follower])?;
-        }
-    }
-    Ok(total / neighbors.as_flattened().len() as f64)
+    let pairs =
+        leaders.iter().zip(neighbors).flat_map(|(leader, matched)| matched.iter().map(move |row| (leader, row)));
+    let correlations = pairs.map(|(leader, row)| measure_rank_correlation(leader, &followers[*row]));
+    Ok(correlations.sum::<Result<f64, _>>()? / neighbors.as_flattened().len() as f64)
 }
 
 /// Measures the rank correlation of two companies.

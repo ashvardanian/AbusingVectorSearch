@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
+from heapq import nlargest
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Literal, NamedTuple, Protocol, get_args
@@ -177,21 +178,22 @@ class ByteWindowsGraphWalk:
         """Start with an empty index."""
         self.index = SequenceIndex.init_ram(SequenceMetric.UTF8_CONTAINMENT)
 
-    def encode(self, lines: sz.Strings) -> list[str]:
+    def encode(self, lines: sz.Strings) -> sz.Strings:
         """Compare the texts themselves."""
-        return [str(line) for line in lines]
+        return lines
 
-    def closest(self, encoded: list[str]) -> tuple[int, float]:
+    def closest(self, encoded: sz.Strings) -> tuple[int, float]:
         """Walk the graph towards the line."""
-        (matches,) = self.index.search(encoded, 1)
+        # USearch reads StringZilla's texts in place, but its type hints don't list them
+        (matches,) = self.index.search(encoded, 1)  # pyright: ignore[reportArgumentType]
         for group, distance in matches:
             # Later bits only break ties, and aren't zero for a repeated text with repeated windows
             return int(group), int(distance * 2**15) / 2**15
         return 0, 1.0
 
-    def insert(self, encoded: list[str], group: int) -> None:
+    def insert(self, encoded: sz.Strings, group: int) -> None:
         """Link the line to its neighbors."""
-        self.index.insert([group], encoded)
+        self.index.insert([group], encoded)  # pyright: ignore[reportArgumentType]
 
 
 class ExactScan:
@@ -326,13 +328,14 @@ def group_arriving_lines(grouper: LineGrouper, skip_fields: int, top: int) -> No
     mask = LineMask({columns: "", rf"(?m){space}+$": "", WORD_WITH_DIGITS_PATTERN: "#"})
     lines_before = 1
     for text in read_whole_lines():
-        lines = mask.split_lines(text)
+        lines, unmasked = mask.split_lines(text), sz.split(text, "\n")
         placed = grouper.place(lines)
         for group, line, count in zip(*np.unique(placed.groups, return_index=True, return_counts=True), strict=True):
             if group < 0:
                 continue
             if group == len(groups):
-                *_, message = str(sz.split(text, "\n")[int(line)]).rstrip().split(maxsplit=skip_fields)
+                # A view would keep the whole chunk in memory for as long as the group
+                *_, message = str(unmasked[int(line)]).rstrip().split(maxsplit=skip_fields)
                 opened = LineGroup(lines_before + int(line), message, float(placed.distances[line]))
                 groups.append(opened)
                 print(f"line {opened.line} is new, {opened.distance:.0%} unlike the closest one before: {message}")
@@ -341,11 +344,11 @@ def group_arriving_lines(grouper: LineGrouper, skip_fields: int, top: int) -> No
         lines_before += len(lines)
 
     print(f"\nMost frequent of {len(groups)} groups:")
-    for group in sorted(groups, key=lambda group: -group.count)[:top]:
+    for group in nlargest(top, groups, key=lambda group: group.count):
         print(f"{group.count:8}x {group.text}")
     print("\nNever repeated, strangest first:")
-    lonely = [group for group in groups if group.count == 1]
-    for group in sorted(lonely, key=lambda group: (-group.distance, -group.line))[:top]:
+    lonely = (group for group in groups if group.count == 1)
+    for group in nlargest(top, lonely, key=lambda group: (group.distance, group.line)):
         print(f"{group.distance:8.0%} line {group.line}: {group.text}")
 
 
@@ -356,16 +359,17 @@ class LabeledLog(NamedTuple):
     templates: Sequence[str]
 
 
+def load_labeled_log(path: Path) -> LabeledLog:
+    """Read the lines of one system with their labels."""
+    with path.open(encoding="utf-8", newline="") as file:
+        records = [(record["Content"], record["EventId"]) for record in csv.DictReader(file)]
+    lines, templates = zip(*records, strict=True)
+    return LabeledLog("\n".join(lines), templates)
+
+
 def load_labeled_logs(directory: Path, systems: Iterable[str]) -> list[LabeledLog]:
     """Read the labeled log of every system."""
-    logs = []
-    for system in systems:
-        path = directory / f"{system}_2k.log_structured.csv"
-        with path.open(encoding="utf-8", newline="") as file:
-            records = [(record["Content"], record["EventId"]) for record in csv.DictReader(file)]
-        lines, templates = zip(*records, strict=True)
-        logs.append(LabeledLog("\n".join(lines), templates))
-    return logs
+    return [load_labeled_log(directory / f"{system}_2k.log_structured.csv") for system in systems]
 
 
 @dataclass
