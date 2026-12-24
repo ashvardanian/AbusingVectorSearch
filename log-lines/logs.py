@@ -24,19 +24,17 @@ Date: December 23, 2026
 """
 
 import csv
-import re
 import sys
 import time
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Literal, NamedTuple, Protocol, get_args
-from zlib import crc32
 
 import numkong as nk
 import numpy as np
@@ -44,15 +42,6 @@ import stringzilla as sz
 from numpy.typing import NDArray
 from usearch import DenseIndex, DenseMetric, Scalar, SequenceIndex, SequenceMetric
 
-
-WORD = re.compile(rb'[=:,;()\[\]"]|[^\s=:,;()\[\]"]+')
-"""Runs without spaces, and the punctuation around values as words of its own."""
-
-WORD_WITH_DIGITS = re.compile(rb'[^\s=:,;()\[\]"]*[0-9][^\s=:,;()\[\]"]*')
-"""What differs between lines that say the same thing."""
-
-DIGITS = re.compile(rb"[0-9]+")
-"""What the simplest baseline hides."""
 
 WORD_BITS = 1024
 """Bits per line, enough for its few dozen words to rarely share one."""
@@ -92,19 +81,18 @@ REPORTED_SYSTEMS = {
 """Systems that no choice was made on, with the same published accuracy."""
 
 
-class Placement(NamedTuple):
-    """The group a line went to, and its distance to the closest line before it."""
+class Placements(NamedTuple):
+    """The group of every line, negative for a blank one, and its distance to the closest line before it."""
 
-    group: int
-    distance: float
-    is_new: bool
+    groups: NDArray[np.int64]
+    distances: NDArray[np.float64]
 
 
 class Memory(Protocol):
     """Remembers lines with their groups, and finds the closest one."""
 
-    def encode(self, line: bytes) -> Any:  # noqa: ANN401
-        """Turn a line into what this memory compares."""
+    def encode(self, lines: sz.Strings) -> Any:  # noqa: ANN401
+        """Turn masked lines into what this memory compares."""
         ...
 
     def closest(self, encoded: Any) -> tuple[int, float]:  # noqa: ANN401
@@ -116,11 +104,47 @@ class Memory(Protocol):
         ...
 
 
-def encode_words(line: bytes) -> NDArray[np.uint8]:
-    """Set one bit per distinct word, and the same one for all words with digits."""
-    bits = np.zeros((1, WORD_BITS), dtype=np.bool_)
-    words = (b"" if DIGITS.search(word) else word for word in WORD.findall(line))
-    bits[0, [crc32(word) % WORD_BITS for word in words]] = True
+class Mask:
+    """Regular expressions with what to write in place of their matches, all in one pass over a text."""
+
+    def __init__(self, replacements: dict[str, str]) -> None:
+        """Compile the expressions, of which earlier ones win where several match."""
+        self.engine = sz.RegexEngine(sz.Strings(replacements))
+        self.replacements = sz.Strings(replacements.values())
+
+    def split_lines(self, text: str) -> sz.Strings:
+        """Mask a text of many lines, none of which grows, before splitting it."""
+        texts = sz.Strings([text])
+        masked, ends = np.empty(texts.tape_nbytes, dtype=np.uint8), np.empty(2, dtype=np.uint64)
+        self.engine.replace(texts, self.replacements, masked, ends)
+        return sz.split(masked[: ends[-1]].data, "\n")
+
+
+WORD = sz.RegexEngine(sz.Strings([r'[=:,;()\[\]"]|[^\s=:,;()\[\]"]+']))
+"""Runs without spaces, and the punctuation around values as words of its own."""
+
+WORD_WITH_DIGITS = r'[^\s=:,;()\[\]"]*[0-9][^\s=:,;()\[\]"]*'
+"""What differs between lines that say the same thing."""
+
+WORDS_MASK = Mask({WORD_WITH_DIGITS: "#"})
+"""Leaves only what lines that say the same thing share."""
+
+
+def hash_all(texts: sz.Strings) -> NDArray[np.uint64]:
+    """Hash every text."""
+    hashes = np.empty(len(texts), dtype=np.uint64)
+    texts.hashes(out=hashes)
+    return hashes
+
+
+def encode_words(lines: sz.Strings) -> NDArray[np.uint8]:
+    """Set one bit per distinct word of every line."""
+    # No word is empty, and the pages of unused rows are never touched
+    words, ends = np.empty((lines.tape_nbytes, 4), dtype=np.uint64), np.empty(len(lines) + 1, dtype=np.uint64)
+    WORD.find(lines, words, ends)
+    words = words[: ends[-1]]
+    bits = np.zeros((len(lines), WORD_BITS), dtype=np.bool_)
+    bits[words[:, 0], hash_all(lines.matched(words)) % WORD_BITS] = True
     return np.packbits(bits, axis=1, bitorder="little")
 
 
@@ -134,8 +158,10 @@ class BitsGraph:
 
     def closest(self, encoded: NDArray[np.uint8]) -> tuple[int, float]:
         """Walk the graph towards the line."""
-        matches = self.index.search(encoded, 1, dtype=Scalar.U1X8)[0]
-        return (int(matches[0].key), matches[0].distance) if matches else (0, 1.0)
+        (matches,) = self.index.search(encoded, 1, dtype=Scalar.U1X8)
+        for group, distance in matches:
+            return int(group), distance
+        return 0, 1.0
 
     def insert(self, encoded: NDArray[np.uint8], group: int) -> None:
         """Link the line to its neighbors."""
@@ -149,44 +175,50 @@ class WindowsGraph:
         """Start with an empty index."""
         self.index = SequenceIndex.init_ram(SequenceMetric.UTF8_CONTAINMENT)
 
-    def encode(self, line: bytes) -> list[bytes]:
-        """Hide the words with digits."""
-        return [WORD_WITH_DIGITS.sub(b"#", line)]
+    def encode(self, lines: sz.Strings) -> list[str]:
+        """Compare the texts themselves."""
+        return [str(line) for line in lines]
 
-    def closest(self, encoded: list[bytes]) -> tuple[int, float]:
+    def closest(self, encoded: list[str]) -> tuple[int, float]:
         """Walk the graph towards the line."""
-        matches = self.index.search(encoded, 1)[0]
-        if not matches:
-            return 0, 1.0
-        # Later bits only break ties, and aren't zero for a repeated text with repeated windows
-        return int(matches[0].key), int(matches[0].distance * 2**15) / 2**15
+        (matches,) = self.index.search(encoded, 1)
+        for group, distance in matches:
+            # Later bits only break ties, and aren't zero for a repeated text with repeated windows
+            return int(group), int(distance * 2**15) / 2**15
+        return 0, 1.0
 
-    def insert(self, encoded: list[bytes], group: int) -> None:
+    def insert(self, encoded: list[str], group: int) -> None:
         """Link the line to its neighbors."""
         self.index.insert([group], encoded)
 
 
 class Scan:
-    """Rows of bytes that a NumKong kernel compares to the new line one by one."""
+    """Rows of a NumKong tensor, all compared to the new line."""
 
-    def __init__(self, row_bytes: int) -> None:
-        """Start with room for a few rows, doubled when it runs out."""
-        self.count = 0
-        self.rows = np.empty((1024, row_bytes), dtype=np.uint8)
-        self.groups = np.empty(1024, dtype=np.int64)
+    def __init__(self, metric: Callable[..., object], largest: int, rows: nk.Tensor) -> None:
+        """Start with no rows, and a metric that returns at most the largest distance."""
+        self.metric, self.largest, self.rows = metric, largest, rows
+        self.distances = np.empty(0)
+        self.groups: list[int] = []
 
-    def nearest(self, distances: NDArray[np.generic]) -> tuple[int, float]:
-        """Pick the smallest of the distances to all rows."""
-        row = int(np.argmin(distances))
-        return int(self.groups[row]), float(distances[row])
+    def closest(self, encoded: NDArray[np.uint8]) -> tuple[int, float]:
+        """Compare the line to all rows."""
+        if not self.groups:
+            return 0, 1.0
+        distances = self.distances[: len(self.groups)]
+        self.metric(encoded, self.rows, dtype=self.rows.dtype, out=distances)
+        row = np.argmin(distances)
+        return self.groups[row], distances[row] / self.largest
 
     def insert(self, encoded: NDArray[np.uint8], group: int) -> None:
-        """Append one row."""
-        if self.count == len(self.rows):
-            self.rows = np.concatenate([self.rows, np.empty_like(self.rows)])
-            self.groups = np.concatenate([self.groups, np.empty_like(self.groups)])
-        self.rows[self.count], self.groups[self.count] = encoded[0], group
-        self.count += 1
+        """Append one row, doubling the tensor when it runs out."""
+        self.groups.append(group)
+        count, (_, columns) = len(self.groups), self.rows.shape
+        if count > len(self.distances):
+            self.distances = np.empty(2 * count)
+            self.rows.reserve(2 * count * columns)
+        self.rows.resize(count, columns)
+        np.asarray(self.rows)[-1] = encoded
 
 
 class BitsScan(Scan):
@@ -194,14 +226,8 @@ class BitsScan(Scan):
 
     def __init__(self) -> None:
         """Start with no rows."""
-        super().__init__(WORD_BITS // 8)
+        super().__init__(nk.jaccard, 1, nk.empty((0, WORD_BITS), dtype="uint1"))
         self.encode = encode_words
-
-    def closest(self, encoded: NDArray[np.uint8]) -> tuple[int, float]:
-        """Compare the line to all rows."""
-        if self.count == 0:
-            return 0, 1.0
-        return self.nearest(np.asarray(nk.jaccard(encoded, self.rows[: self.count], dtype="uint1")))
 
 
 class MinhashScan(Scan):
@@ -209,20 +235,14 @@ class MinhashScan(Scan):
 
     def __init__(self) -> None:
         """Start with no rows."""
-        super().__init__(SKETCH_BYTES)
+        super().__init__(nk.hamming, SKETCH_BYTES, nk.empty((0, SKETCH_BYTES), dtype="uint8"))
         self.engine = sz.NgramsEngine(sz.Strings([]), WINDOWS)
 
-    def encode(self, line: bytes) -> NDArray[np.uint8]:
-        """Keep the smallest hashes of the byte windows, once the words with digits are hidden."""
-        sketch = np.empty((1, SKETCH_BYTES), dtype=np.uint8)
-        self.engine.sketches(sz.Strings([WORD_WITH_DIGITS.sub(b"#", line)]), sketch)
-        return sketch
-
-    def closest(self, encoded: NDArray[np.uint8]) -> tuple[int, float]:
-        """Compare the line to all rows."""
-        if self.count == 0:
-            return 0, 1.0
-        return self.nearest(np.asarray(nk.hamming(encoded, self.rows[: self.count], dtype="uint8")) / SKETCH_BYTES)
+    def encode(self, lines: sz.Strings) -> NDArray[np.uint8]:
+        """Keep the smallest hashes of the byte windows."""
+        sketches = np.empty((len(lines), SKETCH_BYTES), dtype=np.uint8)
+        self.engine.sketches(lines, sketches)
+        return sketches
 
 
 class Method(NamedTuple):
@@ -251,32 +271,21 @@ class Grouper:
         """Start with no groups, and open one for each line further than the threshold from all before it."""
         self.memory, self.threshold, self.groups = memory, threshold, 0
 
-    def place(self, line: bytes) -> Placement:
-        """Join the group of the closest line so far, or open a new group, before remembering the line."""
-        encoded = self.memory.encode(line)
-        group, distance = self.memory.closest(encoded)
-        is_new = distance > self.threshold
-        if is_new:
-            group = self.groups
-            self.groups += 1
-        if distance > 0:
-            self.memory.insert(encoded, group)
-        return Placement(group, distance, is_new)
-
-
-class MaskGrouper:
-    """Groups only the lines that are equal once masked, as a baseline."""
-
-    def __init__(self, mask: re.Pattern[bytes]) -> None:
-        """Start with no groups."""
-        self.mask = mask
-        self.groups: dict[bytes, int] = {}
-
-    def place(self, line: bytes) -> Placement:
-        """Look the masked line up."""
-        masked = self.mask.sub(b"#", line)
-        is_new = masked not in self.groups
-        return Placement(self.groups.setdefault(masked, len(self.groups)), float(is_new), is_new)
+    def place(self, lines: sz.Strings) -> Placements:
+        """Let every masked line join the group of the closest line so far, or open a new group."""
+        placed = Placements(np.full(len(lines), -1), np.zeros(len(lines)))
+        encoded = self.memory.encode(lines)
+        for line, text in enumerate(lines):
+            if not text:
+                continue
+            group, distance = self.memory.closest(encoded[line : line + 1])
+            if distance > self.threshold:
+                group = self.groups
+                self.groups += 1
+            if distance > 0:
+                self.memory.insert(encoded[line : line + 1], group)
+            placed.groups[line], placed.distances[line] = group, distance
+        return placed
 
 
 @dataclass
@@ -289,19 +298,40 @@ class Group:
     count: int = 0
 
 
+def read_texts() -> Iterator[str]:
+    """Yield the whole lines that have arrived on the standard input, so a live log is grouped while it grows."""
+    rest = b""
+    with open(sys.stdin.fileno(), "rb") as file:
+        while chunk := file.read1():
+            whole, newline, rest = (rest + chunk).rpartition(b"\n")
+            if newline:
+                yield whole.decode(errors="replace")
+    if rest:
+        yield rest.decode(errors="replace")
+
+
 def group_input(grouper: Grouper, skip_fields: int, top: int) -> None:
     """Read a log from the standard input, printing new lines as they arrive and a summary at the end."""
     groups: list[Group] = []
-    for line, record in enumerate(sys.stdin.buffer, start=1):
-        fields = record.strip().split(maxsplit=skip_fields)
-        if len(fields) <= skip_fields:
-            continue
-        placement = grouper.place(fields[-1])
-        if placement.is_new:
-            text = fields[-1].decode(errors="replace")
-            groups.append(Group(line, text, placement.distance))
-            print(f"line {line} is new, {placement.distance:.0%} unlike the closest one before: {text}", flush=True)
-        groups[placement.group].count += 1
+    space = r"[^\S\n]"
+    # A line without enough columns has nothing to compare
+    columns = rf"(?m)^(?:{space}*(?:\S+{space}+){{{skip_fields}}}|.+)" if skip_fields else rf"(?m)^{space}+"
+    mask = Mask({columns: "", rf"(?m){space}+$": "", WORD_WITH_DIGITS: "#"})
+    lines_before = 1
+    for text in read_texts():
+        lines = mask.split_lines(text)
+        placed = grouper.place(lines)
+        for group, line, count in zip(*np.unique(placed.groups, return_index=True, return_counts=True), strict=True):
+            if group < 0:
+                continue
+            if group == len(groups):
+                *_, message = str(sz.split(text, "\n")[int(line)]).rstrip().split(maxsplit=skip_fields)
+                opened = Group(lines_before + int(line), message, float(placed.distances[line]))
+                groups.append(opened)
+                print(f"line {opened.line} is new, {opened.distance:.0%} unlike the closest one before: {message}")
+            groups[group].count += count
+        sys.stdout.flush()
+        lines_before += len(lines)
 
     print(f"\nMost frequent of {len(groups)} groups:")
     for group in sorted(groups, key=lambda group: -group.count)[:top]:
@@ -315,8 +345,8 @@ def group_input(grouper: Grouper, skip_fields: int, top: int) -> None:
 class Sample(NamedTuple):
     """Lines of one system without dates and hosts, and the templates they were printed from."""
 
-    lines: list[bytes]
-    templates: list[str]
+    text: str
+    templates: Sequence[str]
 
 
 def load_samples(directory: Path, systems: Iterable[str]) -> list[Sample]:
@@ -324,10 +354,10 @@ def load_samples(directory: Path, systems: Iterable[str]) -> list[Sample]:
     samples = []
     for system in systems:
         path = directory / f"{system}_2k.log_structured.csv"
-        with path.open(encoding="utf-8", errors="surrogateescape", newline="") as file:
+        with path.open(encoding="utf-8", newline="") as file:
             records = [(record["Content"], record["EventId"]) for record in csv.DictReader(file)]
-        lines = [text.encode(errors="surrogateescape") for text, _ in records]
-        samples.append(Sample(lines, [template for _, template in records]))
+        lines, templates = zip(*records, strict=True)
+        samples.append(Sample("\n".join(lines), templates))
     return samples
 
 
@@ -343,7 +373,7 @@ class Result:
     seconds: float = 0.0
 
 
-def grouping_accuracy(templates: list[str], groups: list[int]) -> float:
+def grouping_accuracy(templates: Sequence[str], groups: NDArray[Any]) -> float:
     """Return the share of lines in groups that hold all lines of one template and no others."""
     template_sizes, group_sizes = Counter(templates), Counter(groups)
     pairs = Counter(zip(templates, groups, strict=True)).items()
@@ -351,29 +381,40 @@ def grouping_accuracy(templates: list[str], groups: list[int]) -> float:
     return correct / len(templates)
 
 
-def count_alarms(result: Result, templates: list[str], placements: list[Placement]) -> None:
+def count_alarms(result: Result, templates: Sequence[str], groups: NDArray[Any]) -> None:
     """Compare the lines reported as new to the first lines of the templates."""
-    sizes, seen = Counter(templates), set()
-    for template, placement in zip(templates, placements, strict=True):
+    sizes, seen, opened = Counter(templates), set(), set()
+    for template, group in zip(templates, groups, strict=True):
+        is_new = group not in opened
         if template in seen:
-            result.false_alarms += placement.is_new
+            result.false_alarms += is_new
         elif sizes[template] <= RAREST_LINES:
             result.rare_total += 1
-            result.rare_found += placement.is_new
+            result.rare_found += is_new
         seen.add(template)
+        opened.add(group)
 
 
-def measure(make_grouper: Callable[[], Grouper | MaskGrouper], samples: list[Sample]) -> Result:
+def group_equal(mask: Mask, text: str) -> NDArray[np.uint64]:
+    """Group only the lines that are equal once masked, as a baseline."""
+    return hash_all(mask.split_lines(text))
+
+
+def group_sample(make_memory: Callable[[], Memory], threshold: float, text: str) -> NDArray[np.int64]:
+    """Group lines with an empty memory."""
+    return Grouper(make_memory(), threshold).place(WORDS_MASK.split_lines(text)).groups
+
+
+def measure(place: Callable[[str], NDArray[Any]], samples: list[Sample]) -> Result:
     """Group every sample from scratch, and score it."""
     result = Result()
-    for lines, templates in samples:
-        grouper = make_grouper()
+    for text, templates in samples:
         start = time.perf_counter()
-        placements = [grouper.place(line) for line in lines]
+        groups = place(text)
         result.seconds += time.perf_counter() - start
-        result.lines += len(lines)
-        result.accuracies.append(grouping_accuracy(templates, [placement.group for placement in placements]))
-        count_alarms(result, templates, placements)
+        result.lines += len(groups)
+        result.accuracies.append(grouping_accuracy(templates, groups))
+        count_alarms(result, templates, groups)
     return result
 
 
@@ -382,7 +423,7 @@ def pick_threshold(make_memory: Callable[[], Memory], samples: list[Sample]) -> 
     thresholds = [percent / 100 for percent in range(1, 62, 5)]
     return max(
         thresholds,
-        key=lambda threshold: fmean(measure(lambda: Grouper(make_memory(), threshold), samples).accuracies),
+        key=lambda threshold: fmean(measure(partial(group_sample, make_memory, threshold), samples).accuracies),
     )
 
 
@@ -406,24 +447,19 @@ def print_results(title: str, systems: dict[str, float], results: dict[str, Resu
 def score(directory: Path) -> None:
     """Pick a threshold per method on some systems, and compare the methods on them and on the others."""
     tuning, reported = (load_samples(directory, systems) for systems in (TUNING_SYSTEMS, REPORTED_SYSTEMS))
-    makers: dict[str, Callable[[], Grouper | MaskGrouper]] = {
-        "digits-masked": lambda: MaskGrouper(DIGITS),
-        "words-masked": lambda: MaskGrouper(WORD_WITH_DIGITS),
+    placers: dict[str, Callable[[str], NDArray[Any]]] = {
+        "digits-masked": partial(group_equal, Mask({r"[0-9]+": "#"})),
+        "words-masked": partial(group_equal, WORDS_MASK),
     }
     for name, method in METHODS.items():
         threshold = pick_threshold(method.make_memory, tuning)
-        makers[name] = partial(make_grouper, method, threshold)
+        placers[name] = partial(group_sample, method.make_memory, threshold)
         print(f"{name} groups best under the threshold {threshold:.2f}")
     for title, systems, samples in (
         ("Tuned on", TUNING_SYSTEMS, tuning),
         ("Held out", REPORTED_SYSTEMS, reported),
     ):
-        print_results(title, systems, {name: measure(maker, samples) for name, maker in makers.items()})
-
-
-def make_grouper(method: Method, threshold: float) -> Grouper:
-    """Start a grouper with an empty memory."""
-    return Grouper(method.make_memory(), threshold)
+        print_results(title, systems, {name: measure(place, samples) for name, place in placers.items()})
 
 
 def main(method: MethodName, threshold: float | None, skip_fields: int, top: int, labels: Path | None) -> None:
@@ -432,7 +468,8 @@ def main(method: MethodName, threshold: float | None, skip_fields: int, top: int
         score(labels)
         return
     chosen = METHODS[method]
-    group_input(make_grouper(chosen, chosen.threshold if threshold is None else threshold), skip_fields, top)
+    grouper = Grouper(chosen.make_memory(), chosen.threshold if threshold is None else threshold)
+    group_input(grouper, skip_fields, top)
 
 
 if __name__ == "__main__":

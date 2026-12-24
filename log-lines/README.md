@@ -37,17 +37,18 @@ Never repeated, strangest first:
 - __The distance__ is Jaccard: of all the words in two lines, the share that only one of them has.
 - __The index__ is a [USearch](https://github.com/unum-cloud/USearch) graph, which finds the closest earlier line without comparing to all of them.
 
-Each line searches the index before it is inserted, so the log is read once, in order, and `tail -f` works too:
+[StringZilla](https://github.com/ashvardanian/StringZilla) masks all lines that have arrived in one pass over their text, then splits and hashes their words together.
+Each line then searches the index before it is inserted, so the log is read once, in order, and `tail -f` works too:
 
 ```python
-encoded = self.memory.encode(line)
-group, distance = self.memory.closest(encoded)
-is_new = distance > self.threshold
-if is_new:
-    group = self.groups
-    self.groups += 1
-if distance > 0:
-    self.memory.insert(encoded, group)
+encoded = self.memory.encode(lines)
+for line in range(len(lines)):
+    group, distance = self.memory.closest(encoded[line : line + 1])
+    if distance > self.threshold:
+        group = self.groups
+        self.groups += 1
+    if distance > 0:
+        self.memory.insert(encoded[line : line + 1], group)
 ```
 
 The number of the group is the key, and many lines may share a key, so the closest match answers with a group right away.
@@ -58,7 +59,7 @@ Three more methods show what each choice is worth:
 - `bits-scan` compares the same bits to every stored line, so it never misses the closest one.
   [NumKong](https://github.com/ashvardanian/NumKong) counts the shared bits.
 - `minhash-scan` takes all runs of 5 and 8 bytes instead of words.
-  [StringZilla](https://github.com/ashvardanian/StringZilla) shrinks them to 512 MinHashes, bytes that agree about as often as the two sets of runs overlap, and NumKong counts the ones that differ.
+  StringZilla shrinks them to 512 MinHashes, bytes that agree about as often as the two sets of runs overlap, and NumKong counts the ones that differ.
 - `windows-graph` gives USearch the text itself, and ranks earlier lines by the share of the new line's runs that they lack.
 
 ## Results
@@ -72,12 +73,12 @@ I picked the words and the thresholds on half of the systems, and the table belo
 
 | Lines are grouped if they are … | Accuracy |  Rare caught | False alarms | Lines per second |
 | :------------------------------ | -------: | -----------: | -----------: | ---------------: |
-| Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        1,196,925 |
-| Equal with words masked         |    66.0% |   297 of 298 |         38.6 |          356,772 |
-| Close by `bits-graph`           |    72.5% |   286 of 298 |      __3.6__ |           65,368 |
-| Close by `bits-scan`            |    72.5% |   286 of 298 |      __3.6__ |          170,941 |
-| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |          139,801 |
-| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |           25,554 |
+| Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        5,018,296 |
+| Equal with words masked         |    66.0% |   297 of 298 |         38.6 |        6,536,278 |
+| Close by `bits-graph`           |    72.7% |   287 of 298 |          3.6 |           86,868 |
+| Close by `bits-scan`            |    72.7% |   287 of 298 |      __3.5__ |          410,595 |
+| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |          280,862 |
+| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |           24,516 |
 | Grouped by Drain ¹              |    84.0% |            … |            … |                … |
 
 > ¹ [Published by its authors](https://github.com/logpai/logparser/blob/main/logparser/Drain/README.md), not rerun here, with expressions and thresholds tuned for each system.
@@ -95,7 +96,7 @@ I picked the words and the thresholds on half of the systems, and the table belo
   Logs repeat themselves so much that few distinct lines are left to compare, and the exact scan is faster.
   The graph only pays off once a log has tens of thousands of distinct lines, and then it may miss the closest one.
 
-The loop calls the libraries once per line, as each line must be remembered before the next, so it can't use their batches or threads.
+Only the search goes line by line, as each line must be remembered before the next.
 
 ## Running It
 

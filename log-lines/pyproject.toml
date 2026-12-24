@@ -25,7 +25,7 @@ usearch = { git = "https://github.com/unum-cloud/USearch", rev = "1f1b957281b13b
 
 [tool.uv.extra-build-variables]
 numkong = { NUMKONG_FAMILIES = "set", NUMKONG_DTYPES = "u8;u1" }
-stringzilla = { STRINGZILLA_FAMILIES = "compare;find;ngrams;strings;utf8_norm" }
+stringzilla = { STRINGZILLA_FAMILIES = "compare;find;hash;ngrams;regex;strings;utf8_norm" }
 usearch = { USEARCH_DENSE_DTYPES = "u1x8", USEARCH_SEQUENCE_METRICS = "utf8-containment" }
 
 [tool.pyright]
