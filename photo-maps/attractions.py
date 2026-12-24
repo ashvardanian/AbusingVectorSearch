@@ -237,9 +237,10 @@ def print_view(index: GeospatialIndex, attractions: list[Attraction], query: Dou
 
 def sample_open_places(surface: Grid, ground: Grid) -> Doubles:
     """Pick random streets, squares and parks, where the scan met neither roofs nor trees, and stand there."""
-    rows, columns = np.nonzero(np.abs(surface.heights - ground.heights) < 0.1)
-    sample = np.random.default_rng(seed=42).choice(len(rows), VIEWPOINTS, replace=False)
-    return ground.positions(rows[sample], columns[sample], EYE_METRES)
+    cells = np.flatnonzero(np.abs(surface.heights - ground.heights) < 0.1)
+    sample = np.random.default_rng(seed=42).choice(cells, VIEWPOINTS, replace=False)
+    rows, columns = np.divmod(sample, ground.heights.shape[1])
+    return ground.positions(rows, columns, EYE_METRES)
 
 
 def print_scores(answers: dict[str, NDArray[np.bool_]], exact: NDArray[np.bool_]) -> None:
