@@ -40,12 +40,23 @@ The same index can also scan every board, which gives the exact answer to compar
 
 ```python
 index = DenseIndex.init_ram(dimensions=768, metric=DenseMetric.JACCARD, quantization=Scalar.U1X8, connectivity=32)
-index.on(executor).insert(keys, boards, dtype=Scalar.U1X8)
+index.on(executor).insert(keys, boards, dtype=Scalar.U1X8)  # A NumKong tensor of `uint1`
 index.on(executor).search(queries, 128, dtype=Scalar.U1X8, traversal=Traversal.SCAN)
 ```
 
-NumPy prepares whole columns of boards at once, from playing the first move to sliding rooks along their files.
-That first move matters, as Lichess stores the position before the opponent's mistake.
+The bits live in two [NumKong](https://github.com/ashvardanian/NumKong) tensors, one for the pieces and one for the attacks.
+[Numba](https://numba.pydata.org) compiles the loop that fills them.
+USearch takes those tensors directly, so nothing is packed or converted on the way.
+
+Once the text is read, that loop never looks at one square at a time.
+A set of 64 squares fits one integer, a [bitboard](https://www.chessprogramming.org/Bitboards), so one shift moves all pieces of a kind at once:
+
+- Pawns take with [two shifts](https://www.chessprogramming.org/Pawn_Attacks_(Bitboards)), and all knights jump with [a few more](https://www.chessprogramming.org/Knight_Pattern).
+- Rooks, bishops and queens slide by 1, 2 and then 4 squares, so [three doublings](https://www.chessprogramming.org/Kogge-Stone_Algorithm) reach any distance and stop at the first piece.
+- Turning the board [reverses the 8 bytes](https://www.chessprogramming.org/Flipping_Mirroring_and_Rotating) of each integer, as every rank is one byte.
+
+The loop also plays the first move of every puzzle, as Lichess stores the position before the opponent's mistake.
+[Hacker's Delight](https://www.hackersdelight.org) explains many more tricks like these.
 
 ## Results
 
@@ -77,7 +88,7 @@ A few things don't work:
 
 ## Running It
 
-You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as USearch builds from source in about a minute.
+You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as the libraries build from source in a few minutes.
 Download the [Lichess puzzles](https://database.lichess.org/#puzzles), 300 MB packed and 1.2 GB unpacked:
 
 ```sh

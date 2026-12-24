@@ -3,7 +3,9 @@
 A position becomes 768 bits, one per square for each of the 12 kinds of pieces, turned so that the side to move plays
 up the board. A color-flipped position is then the same position, and the libraries split the work:
 
-- Pandas and NumPy read the puzzles, play the opening mistake and pack the boards, a whole column at a time.
+- Pandas reads the puzzles, a whole column at a time.
+- Numba compiles bit tricks that turn FEN into bits, play the opening mistake and find all attacked squares at once.
+- NumKong holds the bits in tensors, which Numba fills and USearch reads without copies.
 - USearch walks a graph over the bits by the Jaccard distance, or scans them all.
 
 Two sets of bits compete, neither seeing the themes that Lichess gave the puzzles:
@@ -20,11 +22,13 @@ Date: December 23, 2026
 
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from time import perf_counter
-from typing import Literal, NamedTuple, get_args
+from typing import Literal, NamedTuple, cast, get_args
 
+import numba as nb
+import numkong as nk
 import numpy as np
 import pandas as pd
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from usearch import DenseIndex, DenseMetric, Executor, Scalar, Traversal
 from usearch.keys import keys_to_integers
 
@@ -38,31 +42,23 @@ type Bitboards = NDArray[np.uint64]
 PIECES = "PNBRQKpnbrqk"
 """Pieces of the side to move, then of its opponent, as FEN spells them."""
 
-EMPTY = ord(".")
-"""Marks the squares without pieces."""
+NOT_A, NOT_H = np.uint64(0xFEFEFEFEFEFEFEFE), np.uint64(0x7F7F7F7F7F7F7F7F)
+"""Squares where a step to the right or to the left can end."""
 
-UPPER, LOWER = 0xDF, 0x20
-"""Bits that every capital letter has, and the one that only small letters do."""
+NOT_AB, NOT_GH = np.uint64(0xFCFCFCFCFCFCFCFC), np.uint64(0x3F3F3F3F3F3F3F3F)
+"""Squares where a step over two files to the right or to the left can end."""
 
-STRAIGHT = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-"""Steps of a rook, as ranks and files."""
+NOT_1, NOT_8 = np.uint64(0xFFFFFFFFFFFFFF00), np.uint64(0x00FFFFFFFFFFFFFF)
+"""Squares where a step up or down can end."""
 
-DIAGONAL = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
-"""Steps of a bishop, the first two being the captures of a pawn that moves up."""
+STRAIGHT = np.array([(8, NOT_1), (56, NOT_8), (1, NOT_A), (63, NOT_H)], dtype=np.uint64)
+"""Steps of a rook, as bits to rotate a board by, and squares where they can end."""
 
-JUMPS = [(1, 2), (1, -2), (-1, 2), (-1, -2), (2, 1), (2, -1), (-2, 1), (-2, -1)]
-"""Steps of a knight."""
+DIAGONAL = np.array([(9, NOT_1 & NOT_A), (7, NOT_1 & NOT_H), (57, NOT_8 & NOT_A), (55, NOT_8 & NOT_H)], dtype=np.uint64)
+"""Steps of a bishop."""
 
-MOVES = {
-    "P": (DIAGONAL[:2], 1),
-    "p": (DIAGONAL[2:], 1),
-    "n": (JUMPS, 1),
-    "b": (DIAGONAL, 7),
-    "r": (STRAIGHT, 7),
-    "q": (STRAIGHT + DIAGONAL, 7),
-    "k": (STRAIGHT + DIAGONAL, 1),
-}
-"""Steps of every piece, and how many times it can repeat them."""
+ONE = np.uint64(1)
+"""A bit to shift, as Python's own integers are signed in Numba."""
 
 IGNORED_THEMES = [
     *("oneMove", "short", "long", "veryLong", "advantage", "crushing", "equality", "opening", "middlegame", "endgame"),
@@ -82,16 +78,10 @@ class Puzzles(NamedTuple):
     """Puzzles as columns, with a row per puzzle in each."""
 
     table: pd.DataFrame
-    pieces: Bitboards
-    attacks: Bitboards
+    pieces: nk.Tensor
+    attacks: nk.Tensor
     tactics: NDArray[np.bool_]
     games: NDArray[np.bytes_]
-
-    def take(self, rows: slice | NDArray[np.intp]) -> "Puzzles":
-        """Return some of the puzzles."""
-        return Puzzles(
-            self.table.iloc[rows], self.pieces[rows], self.attacks[rows], self.tactics[rows], self.games[rows]
-        )
 
 
 class Ranking(NamedTuple):
@@ -102,99 +92,161 @@ class Ranking(NamedTuple):
     recall: float
 
 
-def letters_of(texts: pd.Series) -> NDArray[np.uint8]:
-    """Return a row of characters per text, all being equally long."""
-    return np.frombuffer(bytearray("".join(texts), "ascii"), dtype=np.uint8).reshape(len(texts), -1)
+COLUMNS = np.array([max(PIECES.find(chr(letter)), 0) for letter in range(256)])
+"""Column of a bitboard for every letter of FEN."""
+
+PLACED = np.array([chr(letter) in PIECES for letter in range(256)], dtype=np.uint64)
+"""One for the letters of FEN that put a piece on the board, and zero for the others."""
+
+ADVANCES = np.array([int(chr(letter)) if chr(letter) in "12345678" else chr(letter) in PIECES for letter in range(256)])
+"""Squares that every letter of FEN moves on by."""
 
 
-def play(squares: NDArray[np.uint8], moves: pd.Series) -> None:
-    """Play a move like `e7e8q` on every board."""
-    letters = letters_of(moves.str[:4]).astype(np.intp)
-    origins = (letters[:, 1] - ord("1")) * 8 + letters[:, 0] - ord("a")
-    targets = (letters[:, 3] - ord("1")) * 8 + letters[:, 2] - ord("a")
-    files, boards = letters[:, 2] - letters[:, 0], np.arange(len(squares))
-    movers = squares[boards, origins]
-    types = movers & UPPER
+@nb.njit
+def place(fen: NDArray[np.uint8], board: Bitboards) -> None:
+    """Put the pieces on an empty board in the order of FEN, from A8 to H1, so with the ranks reversed."""
+    square = 0
+    for letter in fen:
+        if letter == ord(" "):
+            break
+        board[COLUMNS[letter]] |= PLACED[letter] << square
+        square += ADVANCES[letter]
+
+
+@nb.njit
+def play(move: NDArray[np.int64], board: Bitboards) -> bool:
+    """Play a move like `e7e8q` on a board with reversed ranks, and tell if White made it."""
+    origin, target = (ord("8") - move[1]) * 8 + move[0] - ord("a"), (ord("8") - move[3]) * 8 + move[2] - ord("a")
+    files, lifted, landed = move[2] - move[0], ONE << origin, ONE << target
+    mover, captured = 0, False
+    for column in range(len(board)):
+        if board[column] & lifted:
+            mover = column
+        captured |= board[column] & landed != 0
+        board[column] &= ~(lifted | landed)
 
     # A pawn changes files onto an empty square only by taking en passant
-    passing = np.flatnonzero((types == ord("P")) & (files != 0) & (squares[boards, targets] == EMPTY))
-    squares[passing, (origins + files)[passing]] = EMPTY
-    castling = np.flatnonzero((types == ord("K")) & (np.abs(files) == 2))
-    rooks = (origins + np.where(files > 0, 3, -4))[castling]
-    squares[castling, (origins + files // 2)[castling]] = squares[castling, rooks]
-    squares[castling, rooks] = EMPTY
-
-    promoting = np.flatnonzero(moves.str.len() == 5)
-    if len(promoting):
-        promoted = letters_of(moves.iloc[promoting].str[4])[:, 0]
-        movers[promoting] = promoted & UPPER | movers[promoting] & LOWER
-    squares[boards, origins] = EMPTY
-    squares[boards, targets] = movers
+    if mover % 6 == PIECES.index("P") and files != 0 and not captured:
+        board[(mover + 6) % 12] &= ~(ONE << (origin + files))
+    if mover % 6 == PIECES.index("K") and abs(files) == 2:
+        board[mover - 2] ^= ONE << (origin + (3 if files > 0 else -4)) | ONE << (origin + files // 2)
+    board[mover + COLUMNS[move[4]] - 6 if move[4] > ord(" ") else mover] |= landed
+    return mover < 6
 
 
-def turn(squares: NDArray[np.uint8]) -> NDArray[np.uint8]:
-    """Swap the colors and turn the boards around, so that Black plays up."""
-    turned = squares.reshape(-1, 8, 8)[:, ::-1].reshape(-1, 64)
-    return np.where(turned == EMPTY, turned, turned ^ LOWER)
+@nb.njit
+def rotate(squares: np.uint64, bits: np.uint64) -> np.uint64:
+    """Shift a bitboard up, bringing what leaves the 8th rank back at the 1st."""
+    return squares << bits | squares >> (np.uint64(64) - bits)
 
 
-def bitboards_of(squares: NDArray[np.uint8]) -> Bitboards:
-    """Pack the squares of every kind of piece."""
-    boards = np.empty((len(squares), len(PIECES)), dtype=np.uint64)
-    for column, piece in enumerate(PIECES):
-        boards[:, column] = np.packbits(squares == ord(piece), axis=1, bitorder="little").view("<u8")[:, 0]
-    return boards
+@nb.njit
+def reverse_ranks(squares: np.uint64) -> np.uint64:
+    """Swap neighboring ranks, one byte each, then pairs of them, then halves of the board.
+
+    See https://www.chessprogramming.org/Flipping_Mirroring_and_Rotating
+    """
+    odd, low = np.uint64(0x00FF00FF00FF00FF), np.uint64(0x0000FFFF0000FFFF)
+    squares = squares >> 8 & odd | (squares & odd) << 8
+    squares = squares >> 16 & low | (squares & low) << 16
+    return squares >> 32 | squares << 32
 
 
-def attacks_of(boards: Bitboards) -> Bitboards:
-    """Mark every square that each kind of piece attacks or defends, up to the first piece in the way."""
-    empty = ~np.bitwise_or.reduce(boards, axis=1)
-    attacks = np.zeros_like(boards)
-    for column, piece in enumerate(PIECES):
-        steps, repeats = MOVES.get(piece) or MOVES[piece.lower()]
-        for ranks, files in steps:
-            # Steps to the side must not wrap around the edge of the board
-            landing = np.uint64(sum(0x0101010101010101 << file for file in range(8) if 0 <= file - files < 8))
-            shift = ranks * 8 + files
-            front = boards[:, column]
-            for _ in range(repeats):
-                front = (front << shift if shift > 0 else front >> -shift) & landing
-                attacks[:, column] |= front
-                front &= empty
-    return attacks
+@nb.njit
+def slide(sliders: np.uint64, free: np.uint64, shift: np.uint64, landings: np.uint64) -> np.uint64:
+    """Mark all squares on the way of all sliders, up to the first piece, by moving 1, 2 and 4 squares at once.
+
+    See https://www.chessprogramming.org/Kogge-Stone_Algorithm
+    """
+    free &= landings
+    for doubling in range(3):
+        bits = shift << doubling & np.uint64(63)
+        sliders |= free & rotate(sliders, bits)
+        free &= rotate(free, bits)
+    return rotate(sliders, shift) & landings
+
+
+@nb.njit
+def attack(board: Bitboards, attacks: Bitboards) -> None:
+    """Add every square that each kind of piece attacks or defends to empty bitboards.
+
+    See https://www.chessprogramming.org/Knight_Pattern
+    """
+    occupied = np.uint64(0)
+    for squares in board:
+        occupied |= squares
+    attacks[0] = board[0] << 9 & NOT_A | board[0] << 7 & NOT_H
+    attacks[6] = board[6] >> 7 & NOT_A | board[6] >> 9 & NOT_H
+    for side in (0, 6):
+        knights, kings = board[side + 1], board[side + 5]
+        near, far = knights << 1 & NOT_A | knights >> 1 & NOT_H, knights << 2 & NOT_AB | knights >> 2 & NOT_GH
+        attacks[side + 1] = near << 16 | near >> 16 | far << 8 | far >> 8
+        beside = kings << 1 & NOT_A | kings >> 1 & NOT_H
+        attacks[side + 5] = beside | (beside | kings) << 8 | (beside | kings) >> 8
+        for slider, steps in ((3, STRAIGHT), (2, DIAGONAL)):
+            for shift, landings in steps:
+                for column in (side + slider, side + 4):
+                    attacks[column] |= slide(board[column], ~occupied, shift, landings)
+
+
+@nb.njit(parallel=True, cache=True)
+def decode(fens: NDArray[np.uint8], moves: NDArray[np.uint8], boards: Bitboards, attacks: Bitboards) -> None:
+    """Fill empty boards with the positions after a move, turned to the side to move, and with what they attack."""
+    for row in nb.prange(len(fens)):
+        board = boards[row]
+        place(fens[row], board)
+        if play(moves[row].astype(np.int64), board):
+            # Black already plays up, and only has to come first
+            for column in range(6):
+                board[column], board[column + 6] = board[column + 6], board[column]
+        else:
+            for column in range(12):
+                board[column] = reverse_ranks(board[column])
+        attack(board, attacks[row])
+
+
+def bitboards_of(bits: nk.Tensor) -> Bitboards:
+    """View the memory of a tensor as 64-bit integers."""
+    return np.asarray(bits).view(np.uint64)
+
+
+def bytes_of(texts: ArrayLike) -> NDArray[np.uint8]:
+    """Return a row of characters per text, with zeros after the shorter ones."""
+    packed = np.array(texts, dtype="S")
+    return packed.view(np.uint8).reshape(len(packed), -1)
 
 
 def load_puzzles(path: str, count: int) -> Puzzles:
     """Read the first puzzles of the file, which random identifiers keep in a random order."""
     table = pd.read_csv(path, nrows=count, usecols=["PuzzleId", "FEN", "Moves", "Themes", "GameUrl"])
-    positions = table["FEN"].str.split(" ", n=2, expand=True)
-    moves = table["Moves"].str.split(" ", n=2, expand=True)
-
-    # FEN starts from the 8th rank and counts empty squares
-    spelled = str.maketrans({"/": ""} | {str(count): "." * count for count in range(1, 9)})
-    squares = letters_of(positions[0].str.translate(spelled)).reshape(-1, 8, 8)[:, ::-1].reshape(-1, 64)
-    # The position precedes the mistake of the opponent, so the solver is the other side
-    play(squares, moves[0])
-    turned = (positions[1] == "w").to_numpy()
-    squares[turned] = turn(squares[turned])
-    pieces = bitboards_of(squares)
+    pieces, attacks = (nk.zeros((len(table), len(PIECES) * 64), dtype="uint1") for _ in range(2))
+    decode(bytes_of(table["FEN"]), bytes_of(table["Moves"].str[:5]), bitboards_of(pieces), bitboards_of(attacks))
 
     combinations, themes = pd.factorize(table["Themes"].fillna(""))
     flags = pd.Series(themes).str.get_dummies(" ").drop(columns=IGNORED_THEMES, errors="ignore")
     # Older links have no folder in front of the game
     games = table["GameUrl"].str.extract(r"lichess\.org/(?:game/)?(\w{8})", expand=False)
-    return Puzzles(
-        table, pieces, attacks_of(pieces), flags.to_numpy(np.bool_)[combinations], games.to_numpy().astype("S8")
+    return Puzzles(table, pieces, attacks, flags.to_numpy(np.bool_)[combinations], games.to_numpy().astype("S8"))
+
+
+def take(puzzles: Puzzles, rows: NDArray[np.intp]) -> Puzzles:
+    """Copy some of the puzzles."""
+    pieces, attacks = (
+        nk.empty((len(rows), bits.shape[1]), dtype="uint1") for bits in (puzzles.pieces, puzzles.attacks)
     )
+    for bits, taken in ((puzzles.pieces, pieces), (puzzles.attacks, attacks)):
+        np.take(bitboards_of(bits), rows, axis=0, out=bitboards_of(taken))
+    return Puzzles(puzzles.table.iloc[rows], pieces, attacks, puzzles.tactics[rows], puzzles.games[rows])
 
 
 def split(puzzles: Puzzles, count: int, queries: int) -> tuple[Puzzles, Puzzles]:
     """Separate the indexed puzzles from the queries, the first ones after them that need a tactic."""
-    rest = puzzles.take(slice(count, None))
-    rows = np.flatnonzero(rest.tactics.any(axis=1))[:queries]
+    rows = count + np.flatnonzero(puzzles.tactics[count:].any(axis=1))[:queries]
     if len(rows) != queries:
         raise SystemExit("The file has too few puzzles")
-    return puzzles.take(slice(count)), rest.take(rows)
+    pieces, attacks = (cast("nk.Tensor", bits[:count]) for bits in (puzzles.pieces, puzzles.attacks))
+    indexed = Puzzles(puzzles.table.iloc[:count], pieces, attacks, puzzles.tactics[:count], puzzles.games[:count])
+    return indexed, take(puzzles, rows)
 
 
 def from_other_games(puzzles: Puzzles, queries: Puzzles, rows: NDArray[np.intp]) -> NDArray[np.intp]:
@@ -209,14 +261,12 @@ def rank_by(metric: Metric, puzzles: Puzzles, queries: Puzzles, executor: Execut
     """Index all puzzles, and rank them for every query by a scan and by the graph."""
     boards, wanted = (part.pieces if metric == "jaccard" else part.attacks for part in (puzzles, queries))
     index = DenseIndex.init_ram(
-        dimensions=boards.shape[1] * 64, metric=DenseMetric.JACCARD, quantization=Scalar.U1X8, connectivity=32
+        dimensions=boards.shape[1], metric=DenseMetric.JACCARD, quantization=Scalar.U1X8, connectivity=32
     )
     print(f"{metric}:")
     start = perf_counter()
     index.reserve(len(boards))
-    index.on(executor).insert(
-        np.arange(len(boards)), boards.view(np.uint8), dtype=Scalar.U1X8, expansion_factor=CANDIDATES
-    )
+    index.on(executor).insert(np.arange(len(boards)), boards, dtype=Scalar.U1X8, expansion_factor=CANDIDATES)
     print(f"- Built a graph in {perf_counter() - start:.1f} s")
 
     rankings = []
@@ -224,7 +274,7 @@ def rank_by(metric: Metric, puzzles: Puzzles, queries: Puzzles, executor: Execut
     for name, traversal in (("exact scan", Traversal.SCAN), ("graph", Traversal.WALK)):
         start = perf_counter()
         matches = index.on(executor).search(
-            wanted.view(np.uint8), CANDIDATES, dtype=Scalar.U1X8, expansion_factor=CANDIDATES, traversal=traversal
+            wanted, CANDIDATES, dtype=Scalar.U1X8, expansion_factor=CANDIDATES, traversal=traversal
         )
         print(f"- Finished the {name} for all queries in {perf_counter() - start:.2f} s")
         if np.asarray(matches.counts).min() < CANDIDATES:
@@ -282,10 +332,9 @@ def print_example(puzzles: Puzzles, queries: Puzzles, last: Ranking) -> None:
     match = int(nearest[row])
     print(f"\nThe first query sharing a tactic with its nearest puzzle by {last.name}.")
     print(f"Capitals are to move, up the board:\n\n    {'Query':<22}Nearest")
+    asked, found = bitboards_of(queries.pieces)[row], bitboards_of(puzzles.pieces)[match]
     for rank in reversed(range(8)):
-        print(
-            f"  {rank + 1} {rank_of(queries.pieces[row], rank)}     {rank + 1} {rank_of(puzzles.pieces[match], rank)}"
-        )
+        print(f"  {rank + 1} {rank_of(asked, rank)}     {rank + 1} {rank_of(found, rank)}")
     print("    a b c d e f g h       a b c d e f g h\n")
     for puzzle in (queries.table.iloc[row], puzzles.table.iloc[match]):
         print(f"  https://lichess.org/training/{puzzle['PuzzleId']}: {puzzle['Themes']}")
@@ -313,6 +362,8 @@ def main() -> None:
     if arguments.count < CANDIDATES or arguments.queries < 1 or arguments.threads < 0:
         parser.error(f"Expected at least {CANDIDATES} puzzles, one query and no negative threads")
 
+    if arguments.threads:
+        nb.set_num_threads(arguments.threads)
     # Some puzzles after the indexed ones have no tactic, so read more than needed
     everything = load_puzzles(arguments.puzzles, arguments.count + 4 * arguments.queries)
     puzzles, queries = split(everything, arguments.count, arguments.queries)
