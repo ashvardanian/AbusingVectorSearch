@@ -5,10 +5,11 @@ Take `softmax(s * A @ B.T) @ B`, the attention inside of every language model, w
 Every row of the result averages the rows of `B`, and the few most similar to a row of `A` get most of the weight.
 
 The largest matrix is the one in the middle, `C = A @ B.T`.
-For 1,000 texts and 10 million images, `B` takes 4 GB in `f16`, but `C` would take 40 GB in `f32`.
+For 10,000 texts and 10 million images, `B` takes 4 GB in `f16`, but `C` would take 400 GB in `f32`.
 So nobody holds it whole: an exact product computes `C` tile by tile, and a graph computes a few entries of every row.
 
-The short answer is that a graph can be 12x faster than NumPy, if you accept an error of a few percent, and much larger ones for some rows.
+The short answer is that a graph can be 13x faster than NumPy, if you accept an error of a few percent, and much larger ones for some rows.
+If you have a GPU and need every row right, visit all of `B` there instead.
 
 ## Three Dimensions
 
@@ -36,7 +37,7 @@ In return, neither input needs zeros, and nobody has to list the entries in adva
 The exact ways take `B` in tiles of 10,000 rows.
 Every thread computes its part of `C`, turns it into softmax weights, and adds up the rows of the tile with them.
 The weights of a tile are relative to its largest product, so merging two tiles rescales the one with the smaller peak.
-The softmax stays exact, and 18 threads never hold more than 0.72 GB of `C`.
+The softmax stays exact, and 18 threads never hold more than 7.2 GB of `C`.
 
 NumPy has to convert every tile to `f32` first, while [NumKong v8](https://github.com/ashvardanian/NumKong) multiplies `f16` and `bf16` rows directly, and returns `f32`.
 Both then add up the rows with NumPy, and both visit every row, so they slow down as `B` grows.
@@ -56,35 +57,65 @@ The expansion is how many candidates a walk keeps in sight, so a larger one comp
 
 ## Speed and Accuracy
 
-These are 1,000 texts by 10 million images from Yandex Text-to-Image, with 200 columns in `f16` and a sharpness `s` of 100:
+These are 10,000 texts by 10 million images from Yandex Text-to-Image, with 200 columns in `f16` and a sharpness `s` of 100:
 
-| Way to multiply       | Entries per row | Memory for `C` | Median error | Worst 10% | Rows/s |
-| :-------------------- | --------------: | -------------: | -----------: | --------: | -----: |
-| NumPy, every row      |      10,000,000 |        0.72 GB |       1.3e-6 |    2.8e-6 |    139 |
-| NumKong, every row    |      10,000,000 |        0.72 GB |       1.0e-6 |    2.2e-6 |    122 |
-| USearch, walk of 256  |     about 3,700 |        0.09 GB |       2.6e-2 |    2.6e-1 |  1,693 |
-| USearch, walk of 1024 |    about 11,000 |        0.27 GB |       7.6e-3 |    1.0e-1 |    520 |
-| USearch, walk of 4096 |    about 36,000 |        0.86 GB |       1.9e-3 |    3.3e-2 |    103 |
+| Way to multiply        | Entries per row | Memory for `C` | Median error | Worst 10% | Rows/s |
+| :--------------------- | --------------: | -------------: | -----------: | --------: | -----: |
+| NumPy, every row       |      10,000,000 |         7.2 GB |       1.3e-6 |    2.9e-6 |    274 |
+| NumKong, every row     |      10,000,000 |         7.2 GB |       1.0e-6 |    2.3e-6 |    272 |
+| NumKong, GPU attention |      10,000,000 |     not stored |       8.6e-6 |    2.3e-5 |    711 |
+| USearch, walk of 256   |     about 3,700 |         0.9 GB |       2.9e-2 |    2.8e-1 |  3,582 |
+| USearch, walk of 1024  |    about 11,000 |         2.7 GB |       7.9e-3 |    1.1e-1 |  1,134 |
+| USearch, walk of 4096  |    about 36,000 |         8.6 GB |       2.1e-3 |    3.8e-2 |    268 |
 
 > Errors are relative to NumPy in `f64`, and one row in ten exceeds the "worst 10%".
 > Medians of three rounds with 18 threads of an Apple M5 Pro, timed while the Mac was busy with other work, so small differences in speed mean little.
 
 Short walks are much faster, but typical rows are off by a few percent, and for one row in a hundred the walk of 256 misses by about as much as the answer itself.
-Longer walks help slowly, and with 4,096 candidates they are already slower than NumPy.
+Longer walks help slowly, and with 4,096 candidates they are no faster than NumPy.
 
 More rows make the exact ways slower and the walks less accurate:
 
-| Way to multiply       | Rows/s, 1M | Rows/s, 10M | Median error, 1M | Median error, 10M |
-| :-------------------- | ---------: | ----------: | ---------------: | ----------------: |
-| NumPy, every row      |      1,925 |         139 |           1.6e-6 |            1.3e-6 |
-| USearch, walk of 256  |      2,564 |       1,693 |           5.7e-3 |            2.6e-2 |
-| USearch, walk of 1024 |        843 |         520 |           8.9e-4 |            7.6e-3 |
+| Way to multiply        | Rows/s, 1M | Rows/s, 10M | Median error, 1M | Median error, 10M |
+| :--------------------- | ---------: | ----------: | ---------------: | ----------------: |
+| NumPy, every row       |      2,643 |         274 |           1.6e-6 |            1.3e-6 |
+| NumKong, GPU attention |      6,949 |         711 |           1.7e-5 |            8.6e-6 |
+| USearch, walk of 256   |      4,214 |       3,582 |           5.6e-3 |            2.9e-2 |
+| USearch, walk of 1024  |      1,318 |       1,134 |           8.7e-4 |            7.9e-3 |
+
+With a million rows, visiting all of them on the GPU beats even the shortest walk.
+
+## Whole Rows on GPUs
+
+With `--devices metal:0`, the program also visits every row of `B` with the attention of NumKong, in one call per 500,000 rows.
+It never stores `C`, needs no graph, and only rounds the softmax weights to the type of `B`, so its errors stay small for every row.
+So with a GPU, prefer it unless `B` is large and a short walk is accurate enough for you.
+
+Give the GPU many rows of `A` at once, as a call for 100 of them takes almost as long as for 1,000:
+
+| Rows of `A` in a call | Rows/s, 1M |
+| --------------------: | ---------: |
+|                   100 |        394 |
+|                 1,000 |      3,651 |
+|                10,000 |      6,961 |
+
+> Medians of five rounds on the same Mac, whose CPU has matrix units of its own, so NumPy is a strong opponent.
+
+The GPU can walk too, with a graph that takes about half the memory:
+
+| Way to walk           | Median error | Rows/s on the CPU | Rows/s on the GPU |
+| :-------------------- | -----------: | ----------------: | ----------------: |
+| USearch, walk of 256  |       2.5e-2 |             3,582 |             2,517 |
+| USearch, walk of 1024 |       5.5e-3 |             1,134 |             1,088 |
+| USearch, walk of 4096 |       1.1e-3 |               268 |               304 |
+
+> The same 10,000 by 10 million rows, with the errors of the GPU.
 
 ## Graph Costs
 
 The graph isn't free.
-Building it over 10 million rows took 418 seconds on 4 threads, and the index takes 9.8 GB, including its own copy of `B`.
-Compared to NumPy, that pays off after about 63,000 rows of `A` with a walk of 256, or 79,000 with a walk of 1024.
+Building it over 10 million rows took 80 seconds on 18 threads, or 65 on the GPU, and on the CPU the index takes 9.8 GB, including its own copy of `B`.
+Compared to NumPy, that pays off after about 24,000 rows of `A` with a walk of 256, or 29,000 with a walk of 1024.
 So a graph only makes sense when many products share the same `B`.
 
 The sharpness matters just as much.
@@ -145,11 +176,14 @@ curl -r 0-8000000007 $url/base.1B.fbin -o base.10M.fbin
 uv run matmul.py --right base.10M.fbin --right-rows 10000000
 ```
 
+The tables use `--left-rows 10000`, which takes about 13 GB more.
+
 Add `--dtype bfloat16` for the other type of inputs, or `--sharpness 30` for a softer softmax.
-To walk on a GPU, build USearch with its kernels, like these for Apple:
+To use a GPU, build both libraries with its kernels, like these for Apple:
 
 ```sh
-uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all matmul.py --devices metal:0
+uv run --config-settings-package numkong:cmake.define.NUMKONG_METAL_ARCH=all \
+    --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all matmul.py --devices metal:0
 ```
 
 ## Running C++

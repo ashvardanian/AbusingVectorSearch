@@ -15,7 +15,7 @@ It has a billion images, so download only the first million and the first 10,000
     curl -r 0-800000007 $url/base.1B.fbin -o base.1M.fbin
     curl -r 0-8000007 $url/query.public.100K.fbin -o query.10K.fbin
 
-To walk on a GPU, build USearch with its kernels, as the README shows, and add `--devices metal:0` or `cuda:0`.
+To use a GPU, build both libraries with its kernels, as the README shows, and add `--devices metal:0` or `cuda:0`.
 
 File: sparse-matmul/matmul.py
 Author: Ash Vardanian
@@ -50,8 +50,18 @@ USEARCH_INPUT_TYPES: dict[InputType, Scalar] = {"float16": Scalar.F16, "bfloat16
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
 """Prefixes of GPUs in `--devices`."""
 
+NUMKONG_GPUS_BY_PREFIX = {
+    "cuda": nk.capabilities_enabled_cuda,
+    "rocm": nk.capabilities_enabled_rocm,
+    "metal": nk.capabilities_enabled_metal,
+}
+"""Ways to open those GPUs in NumKong."""
+
 ROWS_PER_TILE = 10_000
 """Rows of `B` that every thread averages at once."""
+
+ROWS_PER_GPU_TILE = 500_000
+"""Rows of `B` that one attention call averages on a GPU."""
 
 GRAPH_EXPANSIONS = (256, 1024, 4096)
 """Candidates a walk keeps in sight, from the fastest product to the most accurate one."""
@@ -83,6 +93,7 @@ class DeviceSetup(NamedTuple):
 
     executor: Executor
     make_index: Callable[..., DenseIndex]
+    numkong_gpu: nk.Capability | None = None
 
 
 def open_devices(devices: str, threads: int) -> DeviceSetup:
@@ -100,7 +111,11 @@ def open_devices(devices: str, threads: int) -> DeviceSetup:
         raise SystemExit(f"USearch can't open {devices}: {error}") from None
     if Arena(executor).describe().vendor != vendor:
         raise SystemExit(f"USearch wasn't built for {devices}")
-    return DeviceSetup(executor, partial(DenseIndex.init_vram, devices=ordinals))
+    try:
+        numkong_gpu = NUMKONG_GPUS_BY_PREFIX[prefixes[0]](ordinals[0])
+    except ValueError as error:
+        raise SystemExit(f"NumKong can't open {devices}: {error}") from None
+    return DeviceSetup(executor, partial(DenseIndex.init_vram, devices=ordinals), numkong_gpu)
 
 
 def map_fbin_rows(path: Path, rows: int) -> NDArray[np.float32]:
@@ -157,6 +172,42 @@ def visit_every_row(
         averages = merge_tiles(pool.map(partial(sum_tile, a), tiles))
     bytes_for_tiles = threads * a.shape[0] * min(ROWS_PER_TILE, b.shape[0]) * bytes_per_product
     return SoftmaxProduct(averages, b.shape[0], bytes_for_tiles)
+
+
+def prepare_gpu_attention(
+    a: nk.Tensor, b: nk.Tensor, numkong_type: type[nk.float16 | nk.bfloat16], sharpness: float, gpu: nk.Capability
+) -> Callable[[], SoftmaxProduct]:
+    """Pack `B` on a GPU, to visit all its rows with calls that never store `C`, but round its weights like `B`."""
+    rows, columns = a.shape
+    place = partial(nk.Tensor.copy, capabilities=gpu)
+    queries, query_offsets = place(a), place(nk.Tensor(np.array([0, rows], dtype=np.uint32)))
+    tiles = []
+    for first in range(0, b.shape[0], ROWS_PER_GPU_TILE):
+        tile = place(b[first : first + ROWS_PER_GPU_TILE])
+        size = nk.AttentionPackedMatrix.pack_size(1, columns, tile.shape[0], 1, dtype=numkong_type, capabilities=gpu)
+        storage = place(nk.empty((size,), dtype="uint8"))
+        key_offsets = place(nk.Tensor(np.array([0, tile.shape[0]], dtype=np.uint32)))
+        packed = nk.attention_pack(tile, tile, key_offsets=key_offsets, depth=columns, out=storage, capabilities=gpu)
+        nk.synchronize(gpu)
+        averages, peaks = (place(nk.empty((rows, width), dtype="float32")) for width in (columns, 1))
+        tiles.append((packed, storage, averages, peaks))
+
+    def multiply() -> SoftmaxProduct:
+        for packed, _, averages, peaks in tiles:
+            nk.attention_packed(
+                queries,
+                packed,
+                query_offsets=query_offsets,
+                scale=sharpness,
+                out=averages,
+                log_sum_exp=peaks,
+                capabilities=gpu,
+            )
+        nk.synchronize(gpu)
+        sums = (WeightedSums(np.asarray(tile[2]), np.ones(rows), np.asarray(tile[3])[:, 0]) for tile in tiles)
+        return SoftmaxProduct(merge_tiles(sums), b.shape[0], 0)
+
+    return multiply
 
 
 def walk_graph(
@@ -234,10 +285,14 @@ def main(
     sum_tile_faster = partial(sum_tile_with_numpy, sharpness=sharpness, dtype=np.float32)
     sum_tile_of_narrow_rows = partial(sum_tile_with_numkong, sharpness=sharpness)
     reference = visit_every_row(a, b, sum_tile_exactly, 8, threads).averages
-    ways = {
+    ways: dict[str, Callable[[], SoftmaxProduct]] = {
         "NumPy, every row": partial(visit_every_row, a, b, sum_tile_faster, 4, threads),
         "NumKong, every row": partial(visit_every_row, a, b, sum_tile_of_narrow_rows, 4, threads),
     }
+    if setup.numkong_gpu:
+        ways["NumKong, attention"] = prepare_gpu_attention(
+            a, b, NUMKONG_INPUT_TYPES[dtype], sharpness, setup.numkong_gpu
+        )
     for expansion in GRAPH_EXPANSIONS:
         ways[f"USearch, walk {expansion}"] = partial(
             walk_graph, a, b, index, setup.executor, expansion, sharpness, threads
@@ -253,6 +308,6 @@ if __name__ == "__main__":
     parser.add_argument("--right-rows", type=int, default=1_000_000, help="rows of B to use")
     parser.add_argument("--sharpness", type=float, default=100, help="factor inside the softmax, like in CLIP")
     parser.add_argument("--dtype", choices=get_args(InputType), default="float16", help="type of both inputs")
-    parser.add_argument("--devices", default="cpu", help="where to walk: cpu, or GPUs like metal:0 or cuda:0,cuda:1")
+    parser.add_argument("--devices", default="cpu", help="where to multiply: cpu, or GPUs like metal:0 or cuda:0")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     main(**vars(parser.parse_args()))
