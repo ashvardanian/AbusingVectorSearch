@@ -1,0 +1,118 @@
+# Sampled Matrix Products
+
+Abusing Vector Search for multiplying matrices without computing most of the product.
+Take `softmax(s * A @ B.T) @ B`, the attention inside of every language model, where `A` has M rows, `B` has N rows, and both have K columns.
+Every row of the result averages the rows of `B`, and the few most similar to a row of `A` get most of the weight.
+
+The largest matrix is the one in the middle, `C = A @ B.T`.
+For 1,000 texts and 10 million images, `B` takes 4 GB in `f16`, but `C` would take 40 GB in `f32`.
+So nobody holds it whole: an exact product computes `C` tile by tile, and a graph computes a few entries of every row.
+
+The short answer is that a graph can be 12x faster than NumPy, if you accept an error of a few percent, and much larger ones for some rows.
+
+## Three Dimensions
+
+`C` has M x N entries, and each one sums K products, so the full work is M x N x K.
+Each dimension can be sparse, and every library skips other parts of it:
+
+| Library                          | M, rows of `A` | N, rows of `B`    | K, columns    | Used in     |
+| :------------------------------- | :------------- | :---------------- | :------------ | :---------- |
+| NumPy                            | All            | All               | All           | `matmul.py` |
+| NumKong, dense                   | All            | All               | All           | `matmul.py` |
+| USearch, dense                   | All            | __Closest found__ | All           | `matmul.py` |
+| MKL, cuSPARSE, GraphBLAS: SpGEMM | All            | __Sharing K__     | __Non-zeros__ | …           |
+| cuSPARSE, GraphBLAS: SDDMM       | __Listed__     | __Listed__        | All           | …           |
+
+> "Sharing K" skips rows of `B` without a common non-zero column, so the product stays exact.
+> "Listed" computes only the entries of `C` that the caller asks for.
+
+Only the graph is approximate, as it has to guess which rows of `B` matter for each row of `A`.
+In return, neither input needs zeros, and nobody has to list the entries in advance.
+
+## Exact Tiles
+
+The exact ways take `B` in tiles of 10,000 rows.
+Every thread computes its part of `C`, turns it into softmax weights, and adds up the rows of the tile with them.
+The weights of a tile are relative to its largest product, so merging two tiles rescales the one with the smaller peak.
+The softmax stays exact, and 18 threads never hold more than 0.72 GB of `C`.
+
+NumPy has to convert every tile to `f32` first, while [NumKong v8](https://github.com/ashvardanian/NumKong) multiplies `f16` and `bf16` rows directly, and returns `f32`.
+Both then add up the rows with NumPy, and both visit every row, so they slow down as `B` grows.
+
+## Sparse Walks
+
+[USearch v3](https://github.com/unum-cloud/USearch) links similar rows of `B` into a graph.
+For every row of `A`, a walk moves along the links towards larger products, and `multiply` returns all products it computed on the way:
+
+```python
+c = index.on(executor).multiply(a, 0, expansion_factor=256)
+c.offsets, c.keys, c.scores  # where rows of C start, their columns, and their entries
+```
+
+That is a sparse matrix in the common CSR layout, and all missing entries count as zero weights.
+The expansion is how many candidates a walk keeps in sight, so a larger one computes more entries and takes longer.
+
+## Speed and Accuracy
+
+These are 1,000 texts by 10 million images from Yandex Text-to-Image, with 200 columns in `f16` and a sharpness `s` of 100:
+
+| Way to multiply       | Entries per row | Memory for `C` | Median error | Worst 10% | Rows/s |
+| :-------------------- | --------------: | -------------: | -----------: | --------: | -----: |
+| NumPy, every row      |      10,000,000 |        0.72 GB |       1.3e-6 |    2.8e-6 |    139 |
+| NumKong, every row    |      10,000,000 |        0.72 GB |       1.0e-6 |    2.2e-6 |    122 |
+| USearch, walk of 256  |     about 3,700 |        0.09 GB |       2.6e-2 |    2.6e-1 |  1,693 |
+| USearch, walk of 1024 |    about 11,000 |        0.27 GB |       7.6e-3 |    1.0e-1 |    520 |
+| USearch, walk of 4096 |    about 36,000 |        0.86 GB |       1.9e-3 |    3.3e-2 |    103 |
+
+> Errors are relative to NumPy in `f64`, and one row in ten exceeds the "worst 10%".
+> Medians of three rounds with 18 threads of an Apple M5 Pro, timed while the Mac was busy with other work, so small differences in speed mean little.
+
+Short walks are much faster, but typical rows are off by a few percent, and for one row in a hundred the walk of 256 misses by about as much as the answer itself.
+Longer walks help slowly, and with 4,096 candidates they are already slower than NumPy.
+
+More rows make the exact ways slower and the walks less accurate:
+
+| Way to multiply       | Rows/s, 1M | Rows/s, 10M | Median error, 1M | Median error, 10M |
+| :-------------------- | ---------: | ----------: | ---------------: | ----------------: |
+| NumPy, every row      |      1,925 |         139 |           1.6e-6 |            1.3e-6 |
+| USearch, walk of 256  |      2,564 |       1,693 |           5.7e-3 |            2.6e-2 |
+| USearch, walk of 1024 |        843 |         520 |           8.9e-4 |            7.6e-3 |
+
+## Graph Costs
+
+The graph isn't free.
+Building it over 10 million rows took 418 seconds on 4 threads, and the index takes 9.8 GB, including its own copy of `B`.
+Compared to NumPy, that pays off after about 63,000 rows of `A` with a walk of 256, or 79,000 with a walk of 1024.
+So a graph only makes sense when many products share the same `B`.
+
+The sharpness matters just as much.
+A softer softmax spreads its weight over many more rows, and no short walk can stand in for them: with 1 million images and a sharpness of 30, the typical error of a walk of 256 is 42%.
+
+## Running It
+
+You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as both libraries build from source.
+The data is [Yandex Text-to-Image](https://big-ann-benchmarks.com/neurips21.html), licensed under CC BY 4.0.
+It has a billion images, so these commands download only the first million and 10,000 texts, 808 MB together:
+
+```sh
+url=https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I
+curl -r 0-800000007 $url/base.1B.fbin -o base.1M.fbin
+curl -r 0-8000007 $url/query.public.100K.fbin -o query.10K.fbin
+uv run matmul.py
+```
+
+For the large table, download 8 GB of images, and leave about 23 GB of memory free:
+
+```sh
+curl -r 0-8000000007 $url/base.1B.fbin -o base.10M.fbin
+uv run matmul.py --right base.10M.fbin --right-rows 10000000
+```
+
+Add `--dtype bfloat16` for the other type of inputs, or `--sharpness 30` for a softer softmax.
+To walk on a GPU, build USearch with its kernels, like these for Apple:
+
+```sh
+uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all matmul.py --devices metal:0
+```
+
+Read more in the article on [abusing vector search](https://ashvardanian.com/posts/abusing-vector-search/), or about the engine at https://www.unum.cloud/engines/usearch.
