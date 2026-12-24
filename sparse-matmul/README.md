@@ -250,6 +250,7 @@ uv run --config-settings-package numkong:cmake.define.NUMKONG_METAL_ARCH=all \
 ## Running C++
 
 You need the same CMake and compiler, and CMake downloads the libraries.
+The program compiles with GCC 15, Clang 22 and Apple Clang, while Windows is untested.
 The data is the sparse track of [BigANN 2023](https://big-ann-benchmarks.com/neurips23.html), and MS MARCO is free for non-commercial use only.
 These commands download 69 MB, build the program, and run it:
 
@@ -257,8 +258,8 @@ These commands download 69 MB, build the program, and run it:
 url=https://storage.googleapis.com/ann-challenge-sparse-vectors/csr
 curl -O $url/base_small.csr.gz -O $url/queries.dev.csr.gz
 gunzip base_small.csr.gz queries.dev.csr.gz
-cmake -B build && cmake --build build --target matmul
-build/matmul
+cmake -B build_release && cmake --build build_release --target matmul
+build_release/matmul
 ```
 
 Use `--left` and `--right` to multiply your own files in the same format, and `--threads` to leave some cores free.
@@ -309,9 +310,9 @@ for name in ("base.10M", "query.10K"):
 Then link the 10 million images, which takes 12.8 GB of memory, and multiply:
 
 ```sh
-cmake -B build && cmake --build build --target matmul_c99
-build/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
-build/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
+cmake -B build_release && cmake --build build_release --target matmul_c99
+build_release/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
+build_release/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
 ```
 
 Add a number of threads as the last argument to leave some cores free.

@@ -12,9 +12,9 @@
 !>
 !> Both use as many threads as OpenMP allows, so set `OMP_NUM_THREADS` to leave some cores free.
 !>
-!>     cmake -B build && cmake --build build --target matmul_fortran
-!>     build/matmul_fortran build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
-!>     build/matmul_fortran multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
+!>     cmake -B build_release && cmake --build build_release --target matmul_fortran
+!>     build_release/matmul_fortran build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
+!>     build_release/matmul_fortran multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
 !>
 !> File: sparse-matmul/matmul.f90
 !> Author: Ash Vardanian

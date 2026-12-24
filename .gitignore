@@ -15,6 +15,7 @@
 *.webm
 *.zip
 *.zst
+onnxruntime-*/
 pairs.txt
 
 # Settings that belong to the project
@@ -25,9 +26,8 @@ pairs.txt
 __pycache__/
 
 # Native builds
-.build/
 .pixi/
-build/
+build_*/
 target/
 
 # macOS

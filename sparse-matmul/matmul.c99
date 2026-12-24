@@ -17,9 +17,9 @@
  *  The result has the same layout and holds @c f32 numbers.
  *
  *  @code{.sh}
- *  cmake -B build && cmake --build build --target matmul_c99
- *  build/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
- *  build/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
+ *  cmake -B build_release && cmake --build build_release --target matmul_c99
+ *  build_release/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
+ *  build_release/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
  *  @endcode
  */
 #include <math.h>   // `exp`, `fmax`, `HUGE_VAL`
@@ -152,7 +152,11 @@ static void build_part(FILE* file, size_t first_row, size_t rows, size_t columns
 static long long count_file_bytes(char const* path) {
     FILE* const file = fopen(path, "rb");
     if (!file || fseek(file, 0, SEEK_END)) fail("Can't measure a part");
+#if defined(_WIN32)
+    long long const bytes = _ftelli64(file); // As `ftell` stops at 2 GB there
+#else
     long long const bytes = ftell(file);
+#endif
     fclose(file);
     return bytes;
 }

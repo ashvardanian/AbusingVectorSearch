@@ -5,10 +5,10 @@
  *  @brief Finds the Hacker News comments you half remember, inside the browser.
  *
  *  Mirrors `quotes.py`: loads fewer rows of the same `posts.csv`, indexes their texts, and answers
- *  quotes. The searching is in `quotes.cpp`, compiled to `build/quotes.js`, and no quote leaves
- *  the page. Posts are untrusted, so they only ever become text nodes.
+ *  quotes. The searching is in `quotes.cpp`, compiled to WebAssembly, and no quote leaves the page.
+ *  Posts are untrusted, so they only ever become text nodes.
  */
-import createQuotes from "./build/quotes.js";
+import createQuotes from "./quotes.mjs";
 
 /** Characters in the shortest substrings compared, so shorter quotes cannot match anything. */
 const WINDOW_CHARACTERS = 5;

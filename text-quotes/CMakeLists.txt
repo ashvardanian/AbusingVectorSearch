@@ -18,11 +18,13 @@ if (NOT CMAKE_BUILD_TYPE)
 endif ()
 
 # Every current browser runs 128-bit SIMD, and one thread needs no special headers from the server
-set(USEARCH_MARCH "v128" CACHE STRING "")
-set(USEARCH_MULTIVERSIONED OFF CACHE BOOL "")
-set(USEARCH_DENSE_DTYPES "" CACHE STRING "")
-set(USEARCH_SEQUENCE_METRICS "utf8-containment" CACHE STRING "")
-set(STRINGZILLA_FAMILIES "compare;find;substrings;utf8_runes" CACHE STRING "")
+set(USEARCH_MARCH v128)
+set(USEARCH_MULTIVERSIONED OFF)
+
+# The only parts of the libraries to compile, as we call no others
+set(USEARCH_DENSE_DTYPES "")
+set(USEARCH_SEQUENCE_METRICS utf8-containment)
+set(STRINGZILLA_FAMILIES compare find substrings utf8_runes)
 # Texts need no spatial kernels, which fail to compile under Emscripten
 add_compile_definitions(NUMKONG_FAMILY_SPATIALS=0)
 
@@ -35,8 +37,16 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(usearch)
 
+# Only our own program, as the libraries above keep their own flags
+set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wold-style-cast)
+
 add_executable(quotes quotes.cpp)
-set_target_properties(quotes PROPERTIES COMPILE_WARNING_AS_ERROR ON)
-target_compile_options(quotes PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
 target_link_libraries(quotes PRIVATE usearch::cpp stringzilla::cpp smashtable::header)
-target_link_options(quotes PRIVATE -lembind -sEXPORT_ES6 -sALLOW_MEMORY_GROWTH)
+target_link_options(quotes PRIVATE -lembind -sALLOW_MEMORY_GROWTH)
+set_target_properties(quotes PROPERTIES SUFFIX .mjs) # makes Emscripten write a module to import
+
+# The build folder is the whole page, and links show edits and later downloads without a rebuild
+foreach (file IN ITEMS index.html quotes.js posts.csv)
+    file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/${file} ${CMAKE_CURRENT_BINARY_DIR}/${file} SYMBOLIC)
+endforeach ()

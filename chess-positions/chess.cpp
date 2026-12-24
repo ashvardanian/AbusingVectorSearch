@@ -438,14 +438,14 @@ struct points_t {
     std::uint8_t near_king;
 };
 
-constexpr points_t piece_overlap_k = {
+constexpr points_t piece_overlap_points_k = {
     .same_piece =
         {{{}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}}},
     .other_piece = {},
     .near_king = 1,
 };
 
-constexpr points_t capture_threats_k = {
+constexpr points_t capture_threats_points_k = {
     .same_piece = {{
         {0, 0, 6, 6, 12},       // Empty
         {16, 28, 22, 44, 96},   // Pawn
@@ -492,7 +492,7 @@ struct board_metric {
     /** Looks the points up once per query, not once per candidate. */
     void reset(board_t const& board) noexcept {
         query = board, staged_count = 0, same = {}, same_piece = {}, same_state = {};
-        for (auto const& [kind, points] : nk::enumerate(points_.same_piece)) {
+        for (auto const [kind, points] : nk::enumerate(points_.same_piece)) {
             u64_t const squares = squares_with(board.kind, kind);
             assign(same_piece, squares, points[0]);
             for (std::size_t const state : std::views::iota(0uz, 4uz))
@@ -534,7 +534,7 @@ struct board_metric {
     }
 };
 
-static_assert(us::basic::a_metric<board_metric<capture_threats_k>, board_t, f32_t>,
+static_assert(us::basic::a_metric<board_metric<capture_threats_points_k>, board_t, f32_t>,
               "USearch compiles this metric into its graph of boards");
 
 /** One way to pick the neighbors of every query, nearest first, with a row per query. */
@@ -672,8 +672,8 @@ metric_t parse_metric(sz::string_view_t name) noexcept(false) {
 /** Chooses between graphs compiled for each metric, so that comparing boards never branches. */
 ranking_t rank_by(metric_t metric, dataset_t const& dataset, fu::pool_t& pool) noexcept(false) {
     switch (metric) {
-    case metric_t::piece_overlap_k: return rank_by<piece_overlap_k>("piece overlap", dataset, pool);
-    case metric_t::capture_threats_k: return rank_by<capture_threats_k>("capture threats", dataset, pool);
+    case metric_t::piece_overlap_k: return rank_by<piece_overlap_points_k>("piece overlap", dataset, pool);
+    case metric_t::capture_threats_k: return rank_by<capture_threats_points_k>("capture threats", dataset, pool);
     }
     std::unreachable();
 }
@@ -683,7 +683,7 @@ ranking_t rank_randomly(dataset_t const& dataset) noexcept(false) {
     ranking_t random {"random pairs", neighbor_rows<nk::u32_t>(dataset.queries.size())};
     std::mt19937 generator;
     std::uniform_int_distribution<u32_t> any_row(0, static_cast<u32_t>(dataset.puzzles.size() - 1));
-    for (auto const& [query, puzzle] : nk::enumerate(dataset.queries))
+    for (auto const [query, puzzle] : nk::enumerate(dataset.queries))
         for (nk::u32_t& row : random.rows.row(query).as_vector()) {
             do {
                 row = nk::u32_t {any_row(generator)};
@@ -707,7 +707,7 @@ estimate_t estimate(nk::vector_view<nk::f64_t> shares) noexcept(false) {
 nk::vector<nk::f64_t> shared_tactics(dataset_t const& dataset, ranking_t const& ranking) noexcept(false) {
     auto [shares, status] = nk::vector<nk::f64_t>::zeros(dataset.queries.size());
     require(status, "allocate the shares");
-    for (auto const& [query, puzzle] : nk::enumerate(dataset.queries)) {
+    for (auto const [query, puzzle] : nk::enumerate(dataset.queries)) {
         int found = 0;
         for (nk::u32_t const row : ranking.rows.row(query).as_vector())
             found += (dataset.puzzles[static_cast<u32_t>(row)].tactics & puzzle.tactics) != 0;

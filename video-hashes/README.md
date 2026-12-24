@@ -161,9 +161,9 @@ You need CMake 4.3 or newer, the development files of FFmpeg, and GCC or Clang w
 Run `clips.py` once before, as it cuts the damaged clips:
 
 ```sh
-cmake -B build && cmake --build build --target clips
-build/clips
-build/clips --clip viral.mp4
+cmake -B build_release && cmake --build build_release --target clips
+build_release/clips
+build_release/clips --clip viral.mp4
 ```
 
 `--traversal scan` compares every clip with all pictures instead of following the graph, `--threads` limits the CPU threads, and `--devices metal:0` or `--devices cuda:0,cuda:1` search on GPUs, once USearch is built with `-D USEARCH_METAL_ARCH=all` or `-D USEARCH_CUDA_ARCH=all`.

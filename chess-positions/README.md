@@ -206,10 +206,12 @@ If you write a metric of your own, watch for these:
 
 Built-in metrics remain the faster choice for plain bits, as USearch compares many queries with many boards at once.
 
+The program compiles with GCC 15, Clang 22 and Apple Clang, while Windows is untested:
+
 ```sh
-cmake -B build && cmake --build build --target chess
-build/chess --count 200000
-build/chess --count 200000 --metric capture-threats
+cmake -B build_release && cmake --build build_release --target chess
+build_release/chess --count 200000
+build_release/chess --count 200000 --metric capture-threats
 ```
 
 Read [the article](https://ashvardanian.com/posts/abusing-vector-search/) for the idea behind these demos, and see [USearch](https://www.unum.cloud/engines/usearch) for the engine.

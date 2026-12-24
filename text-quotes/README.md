@@ -146,9 +146,9 @@ USearch and StringZilla are compiled to WebAssembly, and `quotes.js` reads the f
 You need CMake 4.3 or newer, Ninja, and [Emscripten](https://emscripten.org/docs/getting_started/downloads.html):
 
 ```sh
-emcmake cmake -B build -G Ninja
-cmake --build build --target quotes
-python3 -m http.server --bind 127.0.0.1
+emcmake cmake -B build_release -G Ninja
+cmake --build build_release --target quotes
+python3 -m http.server --bind 127.0.0.1 --directory build_release
 ```
 
 Then open [localhost:8000](http://127.0.0.1:8000), and type once the comments are indexed.

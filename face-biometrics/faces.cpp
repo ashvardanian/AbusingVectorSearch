@@ -25,8 +25,8 @@
  *  SFace is known to tell 99.40% of them apart.
  *
  *  @code{.sh}
- *  cmake -B build && cmake --build build --target faces
- *  build/faces --photos lfw --pairs pairs.txt
+ *  cmake -B build_release && cmake --build build_release --target faces
+ *  build_release/faces --photos lfw --pairs pairs.txt
  *  @endcode
  *
  *  @see Photos: https://ndownloader.figshare.com/files/5976018
@@ -70,7 +70,7 @@
 #include <forkunion/forkunion.hpp>     // `fu::pool_t`, `fu::topology_t`
 #include <numkong/numkong.hpp>         // `nk::angular`, `nk::matrix`, `nk::enumerate`
 #include <smashtable/basic_vector.hpp> // `st::vector`
-#include <stringzilla/find.hpp>        // `sz::split`, `sz::rsplit`, `sz::partition`
+#include <stringzilla/find.hpp>        // `sz::split`, `sz::partition`
 #include <stringzilla/string.hpp>      // `sz::string_view_t`
 #include <usearch/usearch.hpp>         // `us::dense_index_t`, `us::executor_t`, `us::arena_t`
 
@@ -113,7 +113,7 @@ enum class photo_outcome_t : unsigned char { failed_k, faceless_k, described_k }
 
 /** One person's folder, and where their photos are in the album. */
 struct person_t {
-    sz::string_view_t folder;
+    std::string folder;
     std::size_t first_photo = 0;
     std::size_t photos_count = 0;
 
@@ -185,11 +185,11 @@ template <typename value_type_>
 }
 
 /** Reads a whole file into a reused buffer, answering if it could. */
-[[nodiscard]] bool read_file(fs::path const& path, bytes_t& bytes) noexcept {
+[[nodiscard]] bool read_file(fs::path const& path, bytes_t& bytes) noexcept(false) {
     std::error_code error;
     std::size_t const size = fs::file_size(path, error);
     if (error || st::failed(bytes.resize(st::assume_uninitialized_t {}, size))) return false;
-    std::unique_ptr<std::FILE, int (*)(std::FILE*)> const file(std::fopen(path.c_str(), "rb"), &std::fclose);
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> const file(std::fopen(path.string().c_str(), "rb"), &std::fclose);
     return file && std::fread(bytes.data(), 1, size, file.get()) == size;
 }
 
@@ -348,9 +348,8 @@ void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::Session
 #pragma region Description
 
 /** The name of the folder a photo is in. */
-[[nodiscard]] sz::string_view_t folder_of_photo(fs::path const& photo) noexcept {
-    auto parts = sz::rsplit(sz::string_view_t {photo.native()}, "/").begin();
-    return *++parts;
+[[nodiscard]] std::string folder_of_photo(fs::path const& photo) noexcept(false) {
+    return photo.parent_path().filename().string();
 }
 
 /** Finds the photos of every person, numbering people by the position of their folder. */
@@ -364,7 +363,7 @@ void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::Session
     std::ranges::sort(album.photos);
 
     for (auto const [photo, path] : nk::enumerate(album.photos)) {
-        sz::string_view_t const folder = folder_of_photo(path);
+        std::string const folder = folder_of_photo(path);
         if (album.people.empty() || album.people.back().folder != folder)
             require(album.people.push_back({.folder = folder, .first_photo = photo}), "Out of memory");
         ++album.people.back().photos_count;
@@ -552,7 +551,7 @@ void score_identification(photo_album_t const& album, std::span<nearest_person_t
 #pragma region Verification
 
 /** Finds photo @p number of the person whose photos are in @p folder. */
-[[nodiscard]] std::size_t locate_photo(photo_album_t const& album, sz::string_view_t folder,
+[[nodiscard]] std::size_t locate_photo(photo_album_t const& album, std::string_view folder,
                                        sz::string_view_t number) noexcept(false) {
     person_t const* person = std::ranges::lower_bound(album.people, folder, {}, &person_t::folder);
     std::size_t const parsed = parse_number(number);

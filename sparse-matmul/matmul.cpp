@@ -155,7 +155,7 @@ void read_narrowed(file_t const& file, std::span<value_type_> values, narrow_typ
 
 /** Reads 64-bit sizes and row offsets, then @c i32 columns and @c f32 weights, narrowing both. */
 [[nodiscard]] sparse_matrix_t read_matrix(fs::path const& path) noexcept(false) {
-    file_t const file {std::fopen(path.c_str(), "rb")};
+    file_t const file {std::fopen(path.string().c_str(), "rb")};
     std::array<std::size_t, 3> sizes;
     read_values<std::size_t>(file, sizes);
     auto const [rows_count, columns_count, entries_count] = sizes;

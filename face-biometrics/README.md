@@ -140,18 +140,18 @@ NumKong leaves them as they are, and compared all 6,000 official pairs faster:
 
 > Both were measured from Python outside the demo, on one thread of a busy Apple M5 Pro, with errors against `f64`.
 
+It compiles with GCC 15, Clang 22 and Apple Clang, while Windows is untested.
 It needs OpenCV v5, ONNX and ONNX Runtime.
 On a Mac, `brew install opencv` provides the first two, and Microsoft the third:
 
 ```sh
 brew install opencv
-mkdir -p build
 runtime=onnxruntime-osx-arm64-1.32.0
-curl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$runtime.tgz | tar -xz -C build
-cmake -B build -D CMAKE_PREFIX_PATH=$PWD/build/$runtime -D USEARCH_METAL_ARCH=all
-cmake --build build --target faces
-build/faces --pairs pairs.txt
-build/faces --pairs pairs.txt --devices metal:0 --traversal walk
+curl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$runtime.tgz | tar -xz
+cmake -B build_metal -D CMAKE_PREFIX_PATH=$PWD/$runtime -D USEARCH_METAL_ARCH=all
+cmake --build build_metal --target faces
+build_metal/faces --pairs pairs.txt
+build_metal/faces --pairs pairs.txt --devices metal:0 --traversal walk
 ```
 
 `brew install onnxruntime` works too, but took much more CPU time to embed faces without a GPU.

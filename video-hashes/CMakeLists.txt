@@ -11,27 +11,28 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif ()
 
-set(USEARCH_DENSE_DTYPES "i8" CACHE STRING "The only storage type compiled into USearch")
-set(NUMKONG_FAMILIES "dot;dots;reduce" CACHE STRING "The only kernel families compiled into NumKong")
-set(NUMKONG_DTYPES "i8;i32" CACHE STRING "The only types compiled into NumKong")
+# The only parts of the libraries to compile, as we call no others
+set(USEARCH_DENSE_DTYPES i8)
+set(NUMKONG_FAMILIES dot dots reduce)
+set(NUMKONG_DTYPES i8 i32)
 
-# USearch fetches the libraries it builds on, NumKong and ForkUnion among them
 include(FetchContent)
 FetchContent_Declare(
     usearch SYSTEM
     GIT_REPOSITORY https://github.com/unum-cloud/USearch
     GIT_TAG 1f1b957281b13b7859bf2ea44f55a82ef25f9586
-    GIT_SUBMODULES ""
+    GIT_SUBMODULES "" # USearch fetches its siblings at the commits it pins
 )
 FetchContent_MakeAvailable(usearch)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavfilter libavformat libavcodec libavutil)
 
+# Only our own program, as the libraries above keep their own flags. It uses GNU extensions, so without -Wpedantic.
+set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+add_compile_options(-Wall -Wextra -Wshadow -Wconversion -Wsign-conversion)
+
 add_executable(clips clips.c23)
 set_source_files_properties(clips.c23 PROPERTIES LANGUAGE C)
-set_target_properties(
-    clips PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS ON COMPILE_WARNING_AS_ERROR ON
-)
-target_compile_options(clips PRIVATE -Wall -Wextra -Wshadow)
+target_compile_features(clips PRIVATE c_std_23)
 target_link_libraries(clips PRIVATE usearch::static numkong::static forkunion::static PkgConfig::FFMPEG)

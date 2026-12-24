@@ -11,9 +11,10 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif ()
 
-set(NUMKONG_FAMILIES "reduce" CACHE STRING "The only kernel families compiled into NumKong")
-set(NUMKONG_DTYPES "f64" CACHE STRING "The only types compiled into NumKong")
-set(STRINGZILLA_FAMILIES "compare;find" CACHE STRING "The only kernel families compiled into StringZilla")
+# The only parts of the libraries to compile, as we call no others
+set(NUMKONG_FAMILIES reduce)
+set(NUMKONG_DTYPES f64)
+set(STRINGZILLA_FAMILIES compare find)
 
 include(FetchContent)
 FetchContent_Declare(
@@ -29,10 +30,14 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(usearch cxxopts)
 
+# Only our own programs, as the libraries above keep their own flags
+add_compile_definitions(NOMINMAX) # or <windows.h> replaces `std::min` and `std::max`
+if (NOT MSVC)
+    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+    add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wold-style-cast)
+endif ()
+
 add_executable(chess chess.cpp)
-set_target_properties(chess PROPERTIES COMPILE_WARNING_AS_ERROR ON)
-target_compile_options(chess PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wold-style-cast)
 target_link_libraries(
     chess PRIVATE usearch_engine_ forkunion::cpp numkong::cpp stringzilla::cpp smashtable::header cxxopts::cxxopts
 )
-target_compile_features(chess PRIVATE cxx_std_23)

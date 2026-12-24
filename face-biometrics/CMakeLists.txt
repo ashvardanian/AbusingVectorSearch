@@ -10,30 +10,27 @@ project(
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif ()
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(USEARCH_DENSE_DTYPES "f16" CACHE STRING "The only storage type compiled into USearch")
-set(NUMKONG_FAMILIES "dot;spatial" CACHE STRING "The only kernel families compiled into NumKong")
-set(NUMKONG_DTYPES "f32" CACHE STRING "The only types compiled into NumKong")
-set(STRINGZILLA_FAMILIES "compare;find" CACHE STRING "The only kernel families compiled into StringZilla")
+# The only parts of the libraries to compile, as we call no others
+set(USEARCH_DENSE_DTYPES f16)
+set(NUMKONG_FAMILIES dot spatial)
+set(NUMKONG_DTYPES f32)
+set(STRINGZILLA_FAMILIES compare find)
 
-# USearch fetches the libraries it builds on, ForkUnion among them, so its submodules would repeat the download.
 include(FetchContent)
 FetchContent_Declare(
-    usearch
+    usearch SYSTEM
     GIT_REPOSITORY https://github.com/unum-cloud/USearch
     GIT_TAG 1f1b957281b13b7859bf2ea44f55a82ef25f9586
-    GIT_SUBMODULES ""
-    SYSTEM
+    GIT_SUBMODULES "" # USearch fetches its siblings at the commits it pins
 )
 FetchContent_Declare(
-    cxxopts
+    cxxopts SYSTEM
     GIT_REPOSITORY https://github.com/jarro2783/cxxopts
     GIT_TAG 44380e5a44706ab7347f400698c703eb2a196202 # 3.3.1
-    SYSTEM
 )
 FetchContent_MakeAvailable(usearch cxxopts)
+
 find_package(OpenCV REQUIRED COMPONENTS core dnn imgcodecs objdetect)
 find_package(ONNX CONFIG REQUIRED)
 
@@ -41,12 +38,15 @@ find_package(ONNX CONFIG REQUIRED)
 find_path(ONNXRUNTIME_INCLUDE onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime REQUIRED)
 find_library(ONNXRUNTIME_LIBRARY onnxruntime REQUIRED)
 
+# Only our own programs, as the libraries above keep their own flags
+add_compile_definitions(NOMINMAX) # or <windows.h> replaces `std::min` and `std::max`
+if (NOT MSVC)
+    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+    add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wold-style-cast)
+    add_compile_options(-Wno-missing-field-initializers) # USearch fills the output fields of its arguments
+endif ()
+
 add_executable(faces faces.cpp)
-set_target_properties(faces PROPERTIES COMPILE_WARNING_AS_ERROR ON)
-# USearch fills the output fields of its arguments itself, so ours stay out of the initializers.
-target_compile_options(
-    faces PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wold-style-cast -Wno-missing-field-initializers
-)
 target_include_directories(faces SYSTEM PRIVATE ${ONNXRUNTIME_INCLUDE})
 target_link_libraries(
     faces PRIVATE usearch::cpp forkunion::cpp numkong::cpp smashtable::header stringzilla::cpp cxxopts::cxxopts

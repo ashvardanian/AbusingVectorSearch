@@ -21,9 +21,9 @@
  *  as in <tt>-D USEARCH_CUDA_ARCH=all</tt> or <tt>-D USEARCH_METAL_ARCH=all</tt>.
  *
  *  @code{.sh}
- *  cmake -B build && cmake --build build --target clips
- *  build/clips --videos videos --clips clips
- *  build/clips --clip viral.mp4
+ *  cmake -B build_release && cmake --build build_release --target clips
+ *  build_release/clips --videos videos --clips clips
+ *  build_release/clips --clip viral.mp4
  *  @endcode
  */
 #include <errno.h>     // `EAGAIN`, `EINVAL`, `ENOMEM`
