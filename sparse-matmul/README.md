@@ -1,16 +1,17 @@
-# Sampled Matrix Products
+# Sparse Matrix Products
 
 Abusing Vector Search for multiplying matrices without computing most of the product.
-Take `softmax(s * A @ B.T) @ B`, the attention inside of every language model, where `A` has M rows, `B` has N rows, and both have K columns.
-Every row of the result averages the rows of `B`, and the few most similar to a row of `A` get most of the weight.
+The product is `C = A @ B.T`, where `A` has M rows, `B` has N rows, and both have K columns.
+A traditional one computes all M x N entries of `C`, while ours only computes those that a graph finds worth it.
 
-The largest matrix is the one in the middle, `C = A @ B.T`.
-For 10,000 texts and 10 million images, `B` takes 4 GB in `f16`, but `C` would take 400 GB in `f32`.
-[Attention over 8-bit floats](https://www.unum.cloud/blog/float8) would halve `B` again, but never shrinks `C`.
-So nobody holds it whole: an exact product computes `C` tile by tile, and a graph computes a few entries of every row.
+```python
+# Traditional: a dense matrix with every entry
+c = a.astype(np.float32) @ b.astype(np.float32).T
 
-The short answer is that a graph can be 13x faster than NumPy, if you accept an error of a few percent, and much larger ones for some rows.
-If you have a GPU and need every row right, visit all of `B` there instead.
+# Alternative: a sparse matrix with the entries that a walk visits
+index.on(executor).insert(np.arange(len(b), dtype=np.uint64), b)
+c = index.on(executor).multiply(a, 0, expansion_factor=256)
+```
 
 ## Three Dimensions
 
@@ -35,100 +36,146 @@ Each dimension can be sparse, and every library skips other parts of it:
 Only the graph is approximate, as it has to guess which rows of `B` matter for each row of `A`.
 In return, neither input needs zeros, and nobody has to list the entries in advance.
 
-## Exact Tiles
+## Output Format
 
-The exact ways take `B` in tiles of 10,000 rows.
-Every thread computes its part of `C`, turns it into softmax weights, and adds up the rows of the tile with them.
-The weights of a tile are relative to its largest product, so merging two tiles rescales the one with the smaller peak.
-The softmax stays exact, and 18 threads never hold more than 7.2 GB of `C`.
+The sparse `C` is a compressed sparse row matrix, or CSR, the common format of SciPy, MKL and cuSPARSE.
+Here is one with 2 rows of `A` and 5 rows of `B`, where each walk skips some entries:
 
-NumPy has to convert every tile to `f32` first, while [NumKong v8](https://github.com/ashvardanian/NumKong) multiplies `f16` and `bf16` rows directly, and returns `f32`.
-Both then add up the rows with NumPy, and both visit every row, so they slow down as `B` grows.
+```text
+Traditional, every entry        Alternative, only visited entries
 
-## Sparse Walks
-
-[USearch v3](https://github.com/unum-cloud/USearch) links similar rows of `B` into a graph.
-For every row of `A`, a walk moves along the links towards larger products, and `multiply` returns all products it computed on the way:
-
-```python
-c = index.on(executor).multiply(a, 0, expansion_factor=256)
-c.offsets, c.keys, c.scores  # where rows of C start, their columns, and their entries
+0.9  0.1  0.3  0.8  0.0         0.9   …    …   0.8   …
+0.2  0.7  0.1  0.0  0.6         0.2  0.7   …    …   0.6
 ```
 
-That is a sparse matrix in the common CSR layout, and all missing entries count as zero weights.
-The expansion is how many candidates a walk keeps in sight, so a larger one computes more entries and takes longer.
+The dense one stores 10 numbers, and the place of each tells its row and column.
+The sparse one stores 5, so it also needs their columns, and where every row starts:
+
+```cpp
+std::array<float, 10> dense {0.9f, 0.1f, 0.3f, 0.8f, 0.0f, //
+                             0.2f, 0.7f, 0.1f, 0.0f, 0.6f};
+
+std::array<float, 5> values {0.8f, 0.9f, 0.7f, 0.6f, 0.2f};
+std::array<std::uint32_t, 5> columns {3, 0, 1, 4, 0};
+std::array<std::size_t, 3> offsets {0, 2, 5}; // row 0 is [0, 2), and row 1 is [2, 5)
+
+for (std::size_t row = 0; row != 2; ++row)
+    for (std::size_t entry = offsets[row]; entry != offsets[row + 1]; ++entry)
+        assert(values[entry] == dense[row * 5 + columns[entry]]);
+```
+
+USearch returns the same three arrays, called `scores`, `keys` and `offsets`, with three differences:
+
+- Columns are the keys that the rows of `B` were inserted with, which take 16 bytes in USearch instead of 4.
+- Scores are computed in `f32`, but the C library and all bindings return them in `f64`, one type for all metrics.
+  Only the C++ templates return `f32` directly.
+- Entries of a row come in the order of the walk, and not sorted by column.
+
+A missing entry is unknown, and not zero, as it would be in other sparse matrices.
+With 24 bytes per entry instead of 4, the sparse `C` is smaller once a walk visits less than a sixth of `B`:
+
+| Way to multiply       | Entries per row | Memory for `C` |
+| :-------------------- | --------------: | -------------: |
+| Dense, in `f32`       |      10,000,000 |         400 GB |
+| USearch, walk of 256  |     about 3,700 |         0.9 GB |
+| USearch, walk of 1024 |    about 11,000 |         2.7 GB |
+| USearch, walk of 4096 |    about 36,000 |         8.6 GB |
+
+> 10,000 texts by 10 million images from Yandex Text-to-Image.
+
+## Input Types
+
+Three types matter: how the rows are stored, how a product is summed, and what `C` holds.
+Every way to multiply starts from the same `f32` rows, and some round them to 16 bits first:
+
+| Way to multiply | Rows of `A` and `B` | Sums and `C` | Shape of `C` | Role                          |
+| :-------------- | :------------------ | :----------- | :----------- | :---------------------------- |
+| NumKong         | `f64`               | `f64`        | Dense        | Right answer for all errors   |
+| NumKong         | `f32`               | `f64`        | Dense        | Traditional, but most precise |
+| NumPy           | `f32`               | `f32`        | Dense        | Traditional                   |
+| NumKong         | `f16` or `bf16`     | `f32`        | Dense        | Traditional, but narrow       |
+| USearch         | `f16` or `bf16`     | `f32`        | Sparse       | Alternative                   |
+
+For `f64` rows, NumKong also tracks the rounding errors of its sums, so that product serves as the right answer.
+The narrow dense products show what 16-bit rows change, while USearch shows what skipping rows adds to that.
+A dense product can also be stored in `f16`, but then every entry of `C` is rounded to three digits, so that isn't compared.
 
 ## Speed and Accuracy
 
-These are 10,000 texts by 10 million images from Yandex Text-to-Image, with 200 columns in `f16` and a sharpness `s` of 100:
+Scientific measurements often repeat a signal, contaminated with white noise, and pile up into very large matrices.
+A dense product compares all of them, so most of its entries are products of noise, where the clean signals would give zero.
+A walk rarely visits those entries, so a sparse product can be closer to that of the clean signals.
 
-| Way to multiply        | Entries per row | Memory for `C` | Median error | Worst 10% | Rows/s |
-| :--------------------- | --------------: | -------------: | -----------: | --------: | -----: |
-| NumPy, every row       |      10,000,000 |         7.2 GB |       1.3e-6 |    2.9e-6 |    270 |
-| NumKong, every row     |      10,000,000 |         7.2 GB |       1.0e-6 |    2.3e-6 |    270 |
-| NumKong, GPU attention |      10,000,000 |     not stored |       8.6e-6 |    2.3e-5 |    710 |
-| USearch, walk of 256   |     about 3,700 |         0.9 GB |       2.9e-2 |    2.8e-1 |  3,600 |
-| USearch, walk of 1024  |    about 11,000 |         2.7 GB |       7.9e-3 |    1.1e-1 |  1,100 |
-| USearch, walk of 4096  |    about 36,000 |         8.6 GB |       2.1e-3 |    3.8e-2 |    270 |
+By default, the program makes such measurements up: it picks one of 500 orthogonal signals for every row, and adds as much noise.
+Real signals are rarely orthogonal, but here the right answer is known, and the program prints two errors.
+Both are root mean squares of the differences from an `f64` product:
 
-> Errors are relative to NumPy in `f64`, and one row in ten exceeds the "worst 10%".
-> On 18 threads of an Apple M5 Pro.
+- __Without noise__ compares all entries of `C` with the product of the clean signals, and missing ones count as zeros.
+  A walk can't tell what it missed, but most entries of this product really are close to zero.
+- __Same rows__ compares the computed entries with the product of the same noisy rows, so it only shows the rounding of types.
 
-Short walks are much faster, but typical rows are off by a few percent, and for one row in a hundred the walk of 256 misses by about as much as the answer itself.
-Longer walks help slowly, and with 4,096 candidates they are no faster than NumPy.
+| Way to multiply       | Types          | Entries per row | Without noise | Same rows |    `C` | Rows/s |
+| :-------------------- | :------------- | --------------: | ------------: | --------: | -----: | -----: |
+| Only zeros            |                |               0 |         0.045 |           |        |        |
+| NumKong               | `f32` → `f64`  |       1,000,000 |         0.076 |     2e-17 |   8 GB |    170 |
+| NumPy                 | `f32` → `f32`  |       1,000,000 |         0.076 |      3e-8 |   4 GB |    580 |
+| NumKong               | `f16` → `f32`  |       1,000,000 |         0.076 |      3e-5 |   4 GB |    470 |
+| USearch, walk of 64   | `f16` → `f32`  |           1,300 |         0.039 |      3e-5 |  31 MB | 13,000 |
+| USearch, walk of 256  | `f16` → `f32`  |           2,700 |         0.029 |      3e-5 |  65 MB |  6,100 |
+| USearch, walk of 1024 | `f16` → `f32`  |           4,800 |         0.021 |      3e-5 | 110 MB |  2,000 |
+| NumKong               | `bf16` → `f32` |       1,000,000 |         0.076 |      2e-4 |   4 GB |    430 |
+| USearch, walk of 64   | `bf16` → `f32` |           1,300 |         0.038 |      2e-4 |  31 MB | 15,000 |
+| USearch, walk of 256  | `bf16` → `f32` |           2,700 |         0.029 |      2e-4 |  65 MB |  6,300 |
+| USearch, walk of 1024 | `bf16` → `f32` |           4,700 |         0.021 |      2e-4 | 110 MB |  2,200 |
 
-More rows make the exact ways slower and the walks less accurate:
+> 1,000 by 1 million synthetic measurements with 512 columns, on 20 threads of an Intel Core i9-13950HX.
 
-| Way to multiply        | Rows/s, 1M | Rows/s, 10M | Median error, 1M | Median error, 10M |
-| :--------------------- | ---------: | ----------: | ---------------: | ----------------: |
-| NumPy, every row       |      2,600 |         270 |           1.6e-6 |            1.3e-6 |
-| NumKong, GPU attention |      6,900 |         710 |           1.7e-5 |            8.6e-6 |
-| USearch, walk of 256   |      4,200 |       3,600 |           5.6e-3 |            2.9e-2 |
-| USearch, walk of 1024  |      1,300 |       1,100 |           8.7e-4 |            7.9e-3 |
+The arithmetic of 16-bit rows is less precise than that of `f32`, as the second error shows.
+The gain comes only from leaving out entries that hold nothing but noise.
+Zeroing all entries under 0.5 in the dense product helps even more, and brings its first error down to 0.003.
+But that still computes every entry first, and somebody has to choose the 0.5.
+On this PC, every walk is also faster than every dense product, but only once the graph is built.
 
-With a million rows, visiting all of them on the GPU beats even the shortest walk.
+A sparse product is the wrong choice for other inputs:
 
-## Whole Rows on GPUs
+- With many measurements of each signal and short walks, most of them are never visited, and every missing one is an error.
+- With signals that overlap, unrelated rows have products too, and a walk leaves them out.
+- Without noise to leave out, a missing entry can only be an error.
 
-With `--devices metal:0`, the program also visits every row of `B` with the attention of NumKong, in one call per 500,000 rows.
-It never stores `C`, needs no graph, and only rounds the softmax weights to the type of `B`, so its errors stay small for every row.
-So with a GPU, prefer it unless `B` is large and a short walk is accurate enough for you.
+Embeddings of texts and images are such inputs, as nearly all of their products matter.
+Nobody knows them without noise, so here the first error compares all entries with the `f64` product of the same rows:
 
-Give the GPU many rows of `A` at once, as a call for 100 of them takes almost as long as for 1,000:
+| Way to multiply       | Types          | Entries per row | All entries | Same rows |    `C` | Rows/s |
+| :-------------------- | :------------- | --------------: | ----------: | --------: | -----: | -----: |
+| Only zeros            |                |               0 |       0.148 |           |        |        |
+| NumKong               | `f32` → `f64`  |       1,000,000 |       0.000 |     2e-17 |   8 GB |    370 |
+| NumPy                 | `f32` → `f32`  |       1,000,000 |       0.000 |      3e-8 |   4 GB |  1,300 |
+| NumKong               | `f16` → `f32`  |       1,000,000 |       0.000 |      2e-5 |   4 GB |    840 |
+| USearch, walk of 64   | `f16` → `f32`  |           1,100 |       0.148 |      2e-5 |  27 MB | 25,000 |
+| USearch, walk of 256  | `f16` → `f32`  |           3,100 |       0.147 |      2e-5 |  74 MB |  7,800 |
+| USearch, walk of 1024 | `f16` → `f32`  |           9,600 |       0.145 |      2e-5 | 230 MB |  1,800 |
+| NumKong               | `bf16` → `f32` |       1,000,000 |       0.000 |      2e-4 |   4 GB |    810 |
+| USearch, walk of 64   | `bf16` → `f32` |           1,100 |       0.148 |      2e-4 |  27 MB | 28,000 |
+| USearch, walk of 256  | `bf16` → `f32` |           3,100 |       0.147 |      2e-4 |  74 MB |  8,700 |
+| USearch, walk of 1024 | `bf16` → `f32` |           9,600 |       0.145 |      2e-4 | 230 MB |  1,900 |
 
-| Rows of `A` in a call | Rows/s, 1M |
-| --------------------: | ---------: |
-|                   100 |        390 |
-|                 1,000 |      3,700 |
-|                10,000 |      7,000 |
+> 1,000 texts by 1 million images from Yandex Text-to-Image, with 200 columns, on 20 threads of an Intel Core i9-13950HX.
 
-> On the same Mac, whose CPU has matrix units of its own, so NumPy is a strong opponent.
+The sparse products are hardly closer than a matrix of only zeros, so use a dense one here.
 
-The GPU can walk too, with a graph that takes about half the memory:
-
-| Way to walk           | Median error | Rows/s on the CPU | Rows/s on the GPU |
-| :-------------------- | -----------: | ----------------: | ----------------: |
-| USearch, walk of 256  |       2.5e-2 |             3,600 |             2,500 |
-| USearch, walk of 1024 |       5.5e-3 |             1,100 |             1,100 |
-| USearch, walk of 4096 |       1.1e-3 |               270 |               300 |
-
-> The same 10,000 by 10 million rows, with the errors of the GPU.
-
-## Graph Costs
-
-The graph isn't free.
-Building it over 10 million rows took 80 seconds on 18 threads, or 65 on the GPU, and on the CPU the index takes 9.8 GB, including its own copy of `B`.
-Compared to NumPy, that pays off after about 24,000 rows of `A` with a walk of 256, or 29,000 with a walk of 1024.
-So a graph only makes sense when many products share the same `B`.
-
-The sharpness matters just as much.
-A softer softmax spreads its weight over many more rows, and no short walk can stand in for them: with 1 million images and a sharpness of 30, the typical error of a walk of 256 is 42%.
+The program multiplies `B` in tiles of 50,000 rows, as a whole dense `C` may not fit in memory.
+Speeds leave out packing `B` for NumKong and building the graph for USearch, which the program prints separately.
+The graph isn't free: for the synthetic `B` it takes 51 seconds in `f16`, enough for NumPy to multiply about 30,000 rows of `A`.
+Over 10 million images with 200 columns it takes 80 seconds on an Apple M5 Pro, and 9.8 GB with its own copy of `B`.
+So it only makes sense when many products share the same `B`.
 
 ## Matrices on SSDs
 
-`matmul.c99` and `matmul.f90` keep `B` on an SSD, so it can be larger than memory.
+`matmul.c99` and `matmul.f90` compute the same sparse `C`, but keep `B` on an SSD, so it can be larger than memory.
 The first command links the rows of `B` into graphs, one after another, and saves each with a copy of its rows.
-The second one walks them, so it only reads the rows on the way, while a dense product has to read all of `B`:
+The second one walks them, reading small pieces from all over the SSD, while a dense product reads all of `B` once, in order.
+So walks only pay off for few rows of `A`, or a `B` far larger than here.
+With 1,000 rows of `A`, they can read more than all of `B`, and take longer:
 
 ```c
 // Traditional: read every row of B, a tile at a time, and compute all entries of C
@@ -146,46 +193,35 @@ usearch_dense_multiply(&(usearch_dense_multiply_t) {.index = index,
 ```
 
 Fortran makes the same calls through `usearch.f90`, a module that describes the C interface of USearch.
-Both programs share their files, and are equally accurate.
+Both write `C` in the same CSR layout as the inputs of `matmul.cpp`, but the entries of a row aren't sorted by column.
+The table compares them with a dense product:
 
-These are the same 10 million images, for different numbers of texts:
+| Rows of `A` | MKL, time | USearch, time | MKL, read | USearch, read | Ten largest found |
+| ----------: | --------: | ------------: | --------: | ------------: | ----------------: |
+|           1 |         … |             … |    4.0 GB |             … |                 … |
+|         100 |         … |             … |    4.0 GB |             … |                 … |
+|       1,000 |         … |             … |    4.0 GB |             … |                 … |
 
-| Rows of `A` | MKL, time | Graph, time | MKL, read | Graph, read | Graph, median error | Graph, worst 10% |
-| ----------: | --------: | ----------: | --------: | ----------: | ------------------: | ---------------: |
-|           1 |    0.59 s |      0.32 s |    4.0 GB |      0.2 GB |              3.0e-3 |                … |
-|          10 |    0.60 s |       1.3 s |    4.0 GB |      0.4 GB |              5.4e-2 |           2.8e-1 |
-|          30 |    0.60 s |       1.7 s |    4.0 GB |      0.6 GB |              1.1e-2 |           1.8e-1 |
-|         100 |    0.84 s |       4.2 s |    4.0 GB |      1.5 GB |              2.1e-2 |           2.1e-1 |
-|       1,000 |     6.7 s |        39 s |    4.0 GB |       13 GB |              2.7e-2 |           2.6e-1 |
+> 10 million images in `f16`, on an Intel Core i9-13950HX with a Crucial T710 and 20 threads, with walks of 256.
+> Every run starts with nothing cached.
 
-> Intel Core i9-13950HX with a Crucial T710, 20 threads, `f16` inputs, walks of 256, and a sharpness of 100.
-> Every run starts with nothing cached, and errors are relative to MKL.
-
-The dense way is oneMKL 2026.3, whose `cblas_gemm_f16f16f32` takes `f16` rows as they are.
-Each thread reads its own tiles of 2,560 rows of `B` with `O_DIRECT`, multiplies them, and adds up the softmax.
+The dense way is oneMKL 2026.3, whose `cblas_gemm_f16f16f32` also takes `f16` rows and returns `f32`.
 That comparison program isn't included here.
 
-The graph only wins for a single row of `A`, and loses from ten rows on, even where it reads less.
-It reads small pieces from all over the SSD, while MKL reads long ones in order.
-Most of its time goes into rows that a walk has already read, as the C interface returns products, but not rows, so averaging them reads them again.
-So on a fast SSD, read all of `B`, unless you multiply very few rows of `A` at a time.
-
-The graph also has to be linked first, and only then does it need little memory:
+The graph has to be linked first, and only then does it need little memory:
 
 | Step                          |  Time |  Memory | Written to the SSD |
 | :---------------------------- | ----: | ------: | -----------------: |
 | Linking `B`                   | 225 s | 12.8 GB |             5.4 GB |
-| Multiplying 1,000 rows of `A` |  39 s |  0.4 GB |                  … |
+| Multiplying 1,000 rows of `A` |     … |       … |                  … |
 
 > The same PC, with all 10 million rows in one graph.
 
-Larger matrices are split into graphs of 10 million rows, so linking never takes more memory than that.
-Every walk then visits all of the graphs, which takes longer.
-If your rows are longer, or your memory is smaller, lower `rows_per_part_k` at the top of either program.
+Larger matrices are split into graphs of 10 million rows, so linking never takes more memory, but every walk then visits all of them.
 
-## Sparse Rows
+## Sparse Columns
 
-The C++ program also skips along K.
+The C++ program skips along two dimensions: rows of `B`, like the others, and columns where either row has a zero.
 Every row is a text, every column a word, and [SPLADE](https://github.com/naver/splade) gives a weight to the few words that matter, so over 99% of both inputs are zeros.
 
 USearch has no metric for such rows, but its C++ templates accept any type you can compare.
@@ -200,7 +236,7 @@ nk::sparse_dot(query.columns.data(), row.columns.data(), query.weights.data(), r
 ```
 
 The exact opponent is Gustavson's algorithm, which only visits rows sharing a column.
-There is no softmax here, so the table shows how many of the ten largest entries of every row a walk finds, and how much of the squared norm of `C` its entries hold:
+The table shows how many of the ten largest entries of every row a walk finds, and how much of the squared norm of `C` its entries hold:
 
 | Way to multiply       | Entries computed | Ten largest found | Squared norm | Rows/s |
 | :-------------------- | ---------------: | ----------------: | -----------: | -----: |
@@ -220,26 +256,23 @@ Its graph takes 18 seconds to build, against 0.06 to transpose `B` for the exact
 ## Running Python
 
 You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as both libraries build from source.
-The data is [Yandex Text-to-Image](https://big-ann-benchmarks.com/neurips21.html), licensed under CC BY 4.0.
+The synthetic measurements need no download, and the program takes 5 GB of memory:
+
+```sh
+uv run matmul.py
+```
+
+Add `--dtype bf16` for only one type of rows, `--expansion 128,512` for walks of other lengths, or `--left-rows` and `--right-rows` for other sizes.
+Pass your own rows with `--left` and `--right`, like those of [Yandex Text-to-Image](https://big-ann-benchmarks.com/neurips21.html), licensed under CC BY 4.0.
 It has a billion images, so these commands download only the first million and 10,000 texts, 808 MB together:
 
 ```sh
 url=https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I
 curl -r 0-800000007 $url/base.1B.fbin -o base.1M.fbin
 curl -r 0-8000007 $url/query.public.100K.fbin -o query.10K.fbin
-uv run matmul.py
+uv run matmul.py --left query.10K.fbin --right base.1M.fbin
 ```
 
-For the large table, download 8 GB of images, and leave about 23 GB of memory free:
-
-```sh
-curl -r 0-8000000007 $url/base.1B.fbin -o base.10M.fbin
-uv run matmul.py --right base.10M.fbin --right-rows 10000000
-```
-
-The tables use `--left-rows 10000`, which takes about 13 GB more.
-
-Add `--dtype bf16` for the other type of inputs, `--sharpness 30` for a softer softmax, or `--expansion 128,512` for walks of other lengths.
 To use a GPU, build both libraries with its kernels, like these for Apple:
 
 ```sh
@@ -264,38 +297,20 @@ build_release/matmul
 
 Use `--left` and `--right` to multiply your own files in the same format, `--expansion 16,64` to choose the walks, and `--threads` to leave some cores free.
 
-## Threads for Averages
-
-Once the walks are done, threads read the rows of `B` and average them.
-The C99 program starts them with [ForkUnion v4](https://github.com/ashvardanian/ForkUnion), and the Fortran one with OpenMP, so you can compare both side by side:
-
-```c
-// OpenMP: the compiler turns a loop into threads
-#pragma omp parallel for schedule(dynamic)
-for (size_t row = 0; row < rows; ++row) average_row(&averaging, row);
-
-// ForkUnion: a library calls a function from its threads
-fu_pool_for_n_dynamic(pool, rows, average_rows, &averaging);
-```
-
-Before that, both put the threads of USearch to sleep, as they would otherwise spin until its next call:
-
-| Threads of the loop       | Time | CPU time |
-| :------------------------ | ---: | -------: |
-| OpenMP, USearch spinning  | 38 s |    952 s |
-| OpenMP, USearch asleep    | 32 s |    190 s |
-| ForkUnion, USearch asleep | 31 s |    189 s |
-
-> The C99 program with either library, averaging for 1,000 rows of `A` on the same PC with 20 threads.
-
 ## Running on SSDs
 
 You need the same tools as for C++.
-Fortran is optional, needs OpenMP, and was tested with GFortran 16.2 and Flang 23.1.
-CMake skips its program if either is missing, and says so.
+Fortran is optional, and was tested with GFortran 16.2 and Flang 23.1.
+CMake skips its program without a compiler, and says so.
 Both run on Linux and macOS, though only small matrices were tried on macOS, and Windows is untested.
 
-Both read `f16` or `bf16`, so convert the images and texts that you downloaded for Python, with `uv run --no-project --with numpy python`:
+The images and texts are the ones for Python, but 10 million rows take 8 GB:
+
+```sh
+curl -r 0-8000000007 $url/base.1B.fbin -o base.10M.fbin
+```
+
+Both read `f16` or `bf16`, so convert both files with `uv run --no-project --with numpy python`:
 
 ```python
 import numpy as np
@@ -312,11 +327,11 @@ Then link the 10 million images, which takes 12.8 GB of memory, and multiply:
 ```sh
 cmake -B build_release && cmake --build build_release --target matmul_c99
 build_release/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
-build_release/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
+build_release/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.csr
 ```
 
 Add a number of threads as the last argument to leave some cores free.
-For Fortran, replace `matmul_c99` with `matmul_fortran`, and set `OMP_NUM_THREADS` instead.
+For Fortran, replace `matmul_c99` with `matmul_fortran`.
 On macOS, GFortran comes with `brew install gcc`.
 
 Read more in the article on [abusing vector search](https://ashvardanian.com/posts/abusing-vector-search/), or about the engine at https://www.unum.cloud/engines/usearch.
