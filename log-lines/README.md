@@ -74,21 +74,28 @@ I picked the words and the thresholds on half of the systems, and the table belo
 
 | Lines are grouped if they are … | Accuracy |  Rare caught | False alarms | Lines per second |
 | :------------------------------ | -------: | -----------: | -----------: | ---------------: |
-| Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        6,382,872 |
-| Equal with words masked         |    66.0% |   297 of 298 |         38.6 |        7,754,129 |
-| Close by `bits-graph`           |    72.7% |   287 of 298 |      __3.5__ |          394,184 |
-| Close by `bits-scan`            |    72.7% |   287 of 298 |      __3.5__ |        2,356,811 |
-| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |        1,942,062 |
-| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |          107,098 |
-| Grouped by Drain ¹              |    84.0% |            … |            … |                … |
+| Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        6,314,022 |
+| Equal with words masked         |    66.0% |   297 of 298 |         38.6 |        7,706,044 |
+| Close by `bits-graph`           |    72.7% |   287 of 298 |      __3.5__ |          421,643 |
+| Close by `bits-scan`            |    72.7% |   287 of 298 |      __3.5__ |        2,491,954 |
+| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |        2,125,457 |
+| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |          123,204 |
+| Grouped by Drain in Loki ¹      |    59.1% |   222 of 298 |          5.3 |        2,087,853 |
+| Grouped by tuned Drain ²        |    84.0% |            … |            … |                … |
 
-> ¹ [Published by its authors](https://github.com/logpai/logparser/blob/main/logparser/Drain/README.md), not rerun here, with expressions and thresholds tuned for each system.
+> ¹ The Go package in [Grafana Loki](https://github.com/grafana/loki) v3.7.11 with its defaults: a depth of 30, a similarity of 0.3 and up to 300 groups.
+> It skips lines of fewer than 4 tokens, 1,664 of these 16,000, which count as groups of their own that are never reported.
+>
+> ² [Published by its authors](https://github.com/logpai/logparser/blob/main/logparser/Drain/README.md), not rerun here, with expressions and thresholds tuned for each system.
 
 - __Search silences false alarms.__
   It raises 11 times fewer than masking the same words, but misses a few rare templates that were a word or two away from a common one.
-- __A dedicated parser groups better.__
-  Drain wins on average, and on some systems even the masks beat the index.
+- __A tuned parser groups better.__
+  Drain wins on average with settings for each system, and on some systems even the masks beat the index.
   On the systems I tuned for, the index leads, but that is where its threshold was picked.
+- __An untuned parser is fast, but groups worse.__
+  Drain as Loki runs it outpaces the graph, though not the exact scan, and wins on OpenSSH and OpenStack.
+  On average it trails the index, misses more rare templates and raises more false alarms.
 - __Byte runs add nothing.__
   Both methods over them do best when they accept little more than equal lines.
 - __Short lines split.__
@@ -120,5 +127,42 @@ for system in Android Apache BGL HDFS HPC Hadoop HealthApp Linux Mac OpenSSH Ope
 done
 uv run logs.py --labels ~/Data/loghub-2k
 ```
+
+## In Go and Kubernetes
+
+The Go version groups lines like the Python one, and also runs as a `kubectl` plugin.
+It has two of the methods: `bits-graph` by default, and `bits-scan` with `--exact`.
+It follows all pods that match a selector at once, with one goroutine reading each container and a single one owning the index:
+
+```sh
+kubectl oddlogs --selector app=web --namespace shop --since 1h
+```
+
+All pods share the groups, as replicas print the same lines, so a line is only shown if no pod has printed one like it:
+
+```text
+web-1 line 1 is new, 100% unlike the closest one before: GET /cart/0 took 0 ms
+web-2 line 1001 is new, 100% unlike the closest one before: disk sda1 remounted read-only
+```
+
+Interrupt it for the summary.
+Pods are listed once, so restart it to follow those created later.
+
+Go can't compile the C++ engine, so CMake builds it once, in a few minutes, together with the other two libraries:
+
+```sh
+go mod download
+build="$HOME/.cache/log-lines"
+cmake -S "$(go list -m -f '{{.Dir}}' github.com/unum-cloud/usearch)" -B "$build" -D CMAKE_BUILD_TYPE=Release \
+    -D USEARCH_DENSE_DTYPES=u1x8
+cmake --build "$build" --target usearch_static numkong_static stringzilla_static --parallel
+export CGO_LDFLAGS="-L$build"
+export CGO_CFLAGS="-O2 -I$build/_deps/stringzilla-src/c -I$build/_deps/stringzilla-src/include"
+go build -o ~/.local/bin/kubectl-oddlogs .
+```
+
+The `CGO_CFLAGS` line points Go at StringZilla's C headers, which its Go module doesn't include.
+Any folder on your `PATH` will do for the binary.
+Files and the standard input work as well, as in `kubectl-oddlogs --skip-fields 3 /var/log/auth.log`.
 
 Read [the article](https://ashvardanian.com/posts/abusing-vector-search/) for more abuses, and [the USearch page](https://www.unum.cloud/engines/usearch) for the engine.
