@@ -36,7 +36,7 @@ All the work is in choosing the numbers:
 A year of 256 trading days has exactly as many ranks as an 8-bit integer has values, so nothing is rounded:
 
 ```python
-days = np.argsort(rows, axis=1)
+days = np.argsort(rows, axis=1, stable=True)
 np.put_along_axis(np.asarray(ranks), days, np.arange(-128, 128, dtype=np.int8)[None], axis=1)
 ```
 
