@@ -1,0 +1,6 @@
+{
+  "files.associations": {
+    "*.c23": "c",
+    "*.c99": "c"
+  }
+}

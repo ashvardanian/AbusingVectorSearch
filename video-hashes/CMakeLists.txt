@@ -28,7 +28,8 @@ FetchContent_MakeAvailable(usearch)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavfilter libavformat libavcodec libavutil)
 
-add_executable(clips clips.c)
+add_executable(clips clips.c23)
+set_source_files_properties(clips.c23 PROPERTIES LANGUAGE C)
 set_target_properties(
     clips PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS ON COMPILE_WARNING_AS_ERROR ON
 )
