@@ -2,10 +2,10 @@
 
 Every sampled frame becomes a difference hash of 112 signs, with no neural network:
 
-- PyAV decodes the videos through FFmpeg, crops every frame as listed in `VIEWS`, and shrinks each to 8x8 gray pixels.
+- PyAV decodes the videos through FFmpeg, and shrinks every frame and its crops in `PICTURE_FILTERS` to 8x8 gray pixels.
 - NumPy compares every pixel to its neighbors: +1 if the next one is brighter, -1 if darker, 0 if the same.
-- USearch indexes every crop on its own, with all crops of all frames of a video sharing one key.
-- NumKong compares every clip to all indexed crops, to count how often the graph picks another video.
+- USearch indexes every picture on its own, with all pictures of a video sharing one key.
+- NumKong compares every clip to all indexed pictures, to count how often the graph picks another video.
 
 A clip and a video are both bags of frames, of any size, and MaxSim compares them as ColBERT compares texts by words:
 it finds the best match of every frame of the clip within each video, and adds those up.
@@ -15,7 +15,7 @@ To search on an Apple GPU, build USearch with its Metal kernels:
 
     uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all clips.py --device gpu
 
-Pass `--clip` to trace a video file of your own, or skip it to score clips damaged in all the ways listed in `DAMAGES`.
+Pass `--clip` to trace a video file of your own, or skip it to score clips damaged in all ways listed in `CLIP_DAMAGES`.
 Every fourth video stays out of the index, and its clips should match nothing.
 Expects a `videos` directory filled by `download.py`, and keeps the damaged clips in `clips` for later runs.
 
@@ -47,10 +47,10 @@ from usearch import DenseIndex, DenseMetric, Executor, On, Scalar
 from usearch.keys import keys_to_integers
 
 
-type Signs = NDArray[np.int8]
+type PictureSigns = NDArray[np.int8]
 """Matrix with one picture per row, and -1, 0 or +1 for every pair of neighboring pixels."""
 
-Method = Literal["maxsim", "votes"]
+MatchingMethod = Literal["maxsim", "votes"]
 """Ways for the frames of a clip to agree on a video."""
 
 Device = Literal["cpu", "gpu"]
@@ -60,12 +60,12 @@ FRAMES_PER_SECOND = 4
 """Sampling rate, as neighboring frames of a video look alike."""
 
 PICTURE_SIDE = 8
-"""Pixels per side of the gray square that every picture shrinks to."""
+"""Pictures are squares of gray pixels."""
 
-SIGNS = 2 * PICTURE_SIDE * (PICTURE_SIDE - 1)
-"""Pairs of neighboring pixels in a picture, half of them down and half across."""
+SIGNS_PER_PICTURE = 2 * PICTURE_SIDE * (PICTURE_SIDE - 1)
+"""One for every pair of neighboring pixels, half of them down and half across."""
 
-VIEWS = ["null"] + [
+PICTURE_FILTERS = ["null"] + [
     f"crop=iw*0.85:ih*0.85:(iw-ow)*{x}:(ih-oh)*{y}" for x, y in ((0.5, 0.5), (0, 0), (1, 0), (0, 1), (1, 1))
 ]
 """FFmpeg filters for the parts of a frame to index: all of it, its center and its corners."""
@@ -76,27 +76,27 @@ CLIP_SECONDS = 10
 CLIPS_PER_VIDEO = 3
 """Random clips to cut from every video."""
 
-CROP = "crop=iw*{size}:ih*{size}:(iw-ow)*{x}:(ih-oh)*{y}"
+RANDOM_CROP_FILTER = "crop=iw*{size}:ih*{size}:(iw-ow)*{x}:(ih-oh)*{y}"
 """Keeps a random rectangle with 75% to 95% of each side."""
 
-DAMAGES = {
+CLIP_DAMAGES = {
     "only cut": "null",
     "compressed": "scale=160:-2",
     "captioned": "overlay=(W-w)/2:H-h-8",
     "1.5x faster": "setpts=PTS/1.5",
     "1.5x slower": "setpts=PTS*1.5",
-    "cropped": CROP,
-    "all but slower": f"{CROP},setpts=PTS/1.5,overlay=(W-w)/2:H-h-8,scale=160:-2",
+    "cropped": RANDOM_CROP_FILTER,
+    "all but slower": f"{RANDOM_CROP_FILTER},setpts=PTS/1.5,overlay=(W-w)/2:H-h-8,scale=160:-2",
 }
 """FFmpeg filters over the clip and a picture of a caption."""
 
-EXPANSION = 64
+GRAPH_EXPANSION = 64
 """Candidates kept by every walk of the graph, as more of them rarely change which video wins."""
 
-REFINEMENTS = 3
+GRAPH_REFINEMENTS = 3
 """Rounds of repairs to a graph built on the GPU, as later ones change little."""
 
-CAPTION = (
+CAPTION_LETTERS = (
     "#   #  ##  ### ###   ###  ##  ###    ### # # ###   ### #  # ## ",
     "#   # #  #  #   #    #   #  # #  #    #  # # #     #   ## # # #",
     "# # # ####  #   #    ##  #  # ###     #  ### ##    ##  # ## # #",
@@ -105,18 +105,18 @@ CAPTION = (
 )
 """A few words in the style of viral videos, one character per pixel."""
 
-LEAST_LEAD = 1.2
+MIN_SCORE_LEAD = 1.2
 """Smallest ratio between the scores of the best video and the runner-up to trust the best."""
 
 
-class Answer(NamedTuple):
+class ClipMatch(NamedTuple):
     """The likeliest source of a clip, and whether it leads far enough to trust."""
 
-    key: int
-    trusted: bool
+    closest_video: int
+    is_trusted: bool
 
 
-def open_filters(stream: VideoStream, filters: str) -> Graph:
+def open_filter_graph(stream: VideoStream, filters: str) -> Graph:
     """Chain comma-separated filters, written as for the `ffmpeg` command."""
     graph = Graph()
     graph.threads = 1
@@ -161,13 +161,13 @@ def filter_frame(graph: Graph, frame: VideoFrame | None) -> Iterator[VideoFrame]
             yield graph.vpull()
 
 
-def read_signs(path: Path, views: Sequence[str]) -> Signs:
-    """Compare neighboring pixels in tiny pictures of all `views` of the sampled frames."""
+def read_pictures_of_file(path: Path, filters: Sequence[str]) -> PictureSigns:
+    """Compare neighboring pixels in one tiny picture per filter of every sampled frame."""
     shrink = f"scale={PICTURE_SIDE}:{PICTURE_SIDE}:flags=area"
     with av.open(path) as video:
         stream = video.streams.video[0]
-        sampler = open_filters(stream, f"fps={FRAMES_PER_SECOND}")
-        shrinkers = [open_filters(stream, f"format=gray,{view},{shrink}") for view in views]
+        sampler = open_filter_graph(stream, f"fps={FRAMES_PER_SECOND}")
+        shrinkers = [open_filter_graph(stream, f"format=gray,{crop},{shrink}") for crop in filters]
         pictures = [
             picture.to_ndarray()
             for frame in chain(decode_frames(video), [None])
@@ -181,7 +181,7 @@ def read_signs(path: Path, views: Sequence[str]) -> Signs:
 
 def draw_caption() -> VideoFrame:
     """Draw white letters with a black outline over a transparent background."""
-    letters = np.array([[pixel == "#" for pixel in row] for row in CAPTION], dtype=np.uint8)
+    letters = np.array([[pixel == "#" for pixel in row] for row in CAPTION_LETTERS], dtype=np.uint8)
     letters = np.pad(letters.repeat(4, axis=0).repeat(4, axis=1), 4)
     outlined = sliding_window_view(np.pad(letters, 2), (5, 5)).max(axis=(2, 3))
     caption = VideoFrame.from_ndarray(np.stack([letters, letters, letters, outlined], axis=2) * 255, format="rgba")
@@ -200,7 +200,7 @@ def write_clip(path: Path, start: float, damages: dict[Path, str]) -> None:
             file = files.enter_context(av.open(damaged, "w"))
             encoded = file.add_stream("libx264", rate=stream.average_rate, options={"crf": "35"})
             encoded.cctx.thread_count = 1
-            outputs.append((open_filters(stream, f"{filters},{even}"), file, encoded))
+            outputs.append((open_filter_graph(stream, f"{filters},{even}"), file, encoded))
         for frame in chain(decode_frames(video, start, CLIP_SECONDS), [None]):
             for graph, file, encoded in outputs:
                 for picture in filter_frame(graph, frame):
@@ -220,55 +220,55 @@ def write_clips(path: Path, seconds: float, directory: Path) -> None:
     for number in range(CLIPS_PER_VIDEO):
         start = random.uniform(0, max(0, seconds - CLIP_SECONDS))
         crop = {"size": random.uniform(0.75, 0.95), "x": random.uniform(), "y": random.uniform()}
-        names = {damage: directory / damage / f"{path.stem}-{number}.mp4" for damage in DAMAGES}
-        write_clip(path, start, {names[damage]: filters.format(**crop) for damage, filters in DAMAGES.items()})
+        names = {damage: directory / damage / f"{path.stem}-{number}.mp4" for damage in CLIP_DAMAGES}
+        write_clip(path, start, {names[damage]: filters.format(**crop) for damage, filters in CLIP_DAMAGES.items()})
 
 
-def init_index(device: Device) -> tuple[Executor, On[DenseIndex]]:
+def open_picture_index(device: Device) -> tuple[Executor, On[DenseIndex]]:
     """Create an empty index, and the threads or the GPU that will drive it."""
     if device == "cpu":
         executor = Executor.for_ram()
-        return executor, DenseIndex.init_ram(SIGNS, DenseMetric.INNER, Scalar.I8).on(executor)
+        return executor, DenseIndex.init_ram(SIGNS_PER_PICTURE, DenseMetric.INNER, Scalar.I8).on(executor)
     executor = Executor.for_vram(devices=[0])
-    return executor, DenseIndex.init_vram(SIGNS, DenseMetric.INNER, Scalar.I8, devices=[0]).on(executor)
+    return executor, DenseIndex.init_vram(SIGNS_PER_PICTURE, DenseMetric.INNER, Scalar.I8, devices=[0]).on(executor)
 
 
-def match_by_maxsim(index: On[DenseIndex], clips: Sequence[Signs]) -> list[Answer]:
+def match_clips_by_maxsim(index: On[DenseIndex], clips: Sequence[PictureSigns]) -> list[ClipMatch]:
     """Sum the similarities of all frames of a clip to their nearest pictures in the same video."""
-    most_frames = max(1, *(len(clip) for clip in clips))
+    max_frames = max(1, *(len(clip) for clip in clips))
     # Rows of zeros pad all clips to one length, adding nothing to the score of any video
-    queries = np.zeros((len(clips), most_frames, SIGNS), dtype=np.int8)
+    queries = np.zeros((len(clips), max_frames, SIGNS_PER_PICTURE), dtype=np.int8)
     for query, clip in zip(queries, clips, strict=True):
         query[: len(clip)] = clip
-    products = index.maxsim(queries.reshape(-1, SIGNS), most_frames, 2, expansion_factor=EXPANSION)
-    videos = keys_to_integers(products.keys).tolist()
-    scores = np.asarray(products.scores).tolist()
-    answers = []
-    for start, end in pairwise(np.asarray(products.offsets).tolist()):
+    matches = index.maxsim(queries.reshape(-1, SIGNS_PER_PICTURE), max_frames, 2, expansion_factor=GRAPH_EXPANSION)
+    videos = keys_to_integers(matches.keys).tolist()
+    scores = np.asarray(matches.scores).tolist()
+    clip_matches = []
+    for start, end in pairwise(np.asarray(matches.offsets).tolist()):
         first, second = [*scores[start:end], 0, 0][:2]
-        answers.append(Answer(videos[start], first > LEAST_LEAD * second))
-    return answers
+        clip_matches.append(ClipMatch(videos[start], first > MIN_SCORE_LEAD * second))
+    return clip_matches
 
 
-def match_by_votes(index: On[DenseIndex], clips: Sequence[Signs]) -> list[Answer]:
+def match_clips_by_votes(index: On[DenseIndex], clips: Sequence[PictureSigns]) -> list[ClipMatch]:
     """Let each frame of a clip vote for the video of its nearest indexed picture."""
-    matches = index.search(np.concatenate(clips), 1, expansion_factor=EXPANSION)
+    matches = index.search(np.concatenate(clips), 1, expansion_factor=GRAPH_EXPANSION)
     videos = keys_to_integers(matches.keys).ravel().tolist()
-    answers = []
+    clip_matches = []
     start = 0
     for clip in clips:
         ranked = Counter(videos[start : start + len(clip)]).most_common(2)
         (video, first), (_, second) = [*ranked, (0, 0), (0, 0)][:2]
-        answers.append(Answer(video, first > LEAST_LEAD * second))
+        clip_matches.append(ClipMatch(video, first > MIN_SCORE_LEAD * second))
         start += len(clip)
-    return answers
+    return clip_matches
 
 
-MATCHERS = {"maxsim": match_by_maxsim, "votes": match_by_votes}
+CLIP_MATCHERS = {"maxsim": match_clips_by_maxsim, "votes": match_clips_by_votes}
 """Functions that trace a batch of clips, for every method."""
 
 
-def find_closest(packed: dict[int, nk.PackedMatrix], clip: Signs) -> int:
+def find_closest_video_exactly(packed: dict[int, nk.PackedMatrix], clip: PictureSigns) -> int:
     """Name the video that an exact MaxSim over all pictures puts first."""
     scores = {
         video: np.maximum.reduce(nk.dots_packed(clip, pictures), axis=1).sum() for video, pictures in packed.items()
@@ -276,36 +276,38 @@ def find_closest(packed: dict[int, nk.PackedMatrix], clip: Signs) -> int:
     return max(scores, key=scores.__getitem__)
 
 
-def is_held_out(video: int) -> bool:
+def is_held_out_video(video: int) -> bool:
     """Whether a video stays out of the index, so that its clips should match nothing."""
     return video % 4 == 3
 
 
-def print_scores(damage: str, videos: Sequence[int], answers: Sequence[Answer]) -> None:
+def print_damage_scores(damage: str, videos: Sequence[int], clip_matches: Sequence[ClipMatch]) -> None:
     """Print how often one kind of damage hides the source of a clip, or makes up a wrong one."""
-    pairs = list(zip(videos, answers, strict=True))
-    first = np.mean([answer.key == video for video, answer in pairs if not is_held_out(video)])
-    trusted = np.mean([answer == (video, True) for video, answer in pairs if not is_held_out(video)])
-    alarms = np.mean([answer.trusted for video, answer in pairs if is_held_out(video)])
+    pairs = list(zip(videos, clip_matches, strict=True))
+    first = np.mean([match.closest_video == video for video, match in pairs if not is_held_out_video(video)])
+    trusted = np.mean([match == (video, True) for video, match in pairs if not is_held_out_video(video)])
+    alarms = np.mean([match.is_trusted for video, match in pairs if is_held_out_video(video)])
     print(f"{damage:<16}{first:>14.1%}{trusted:>14.1%}{alarms:>14.1%}")
 
 
-def pick_frames(signs: Signs, count: int) -> Signs:
+def pick_frames(signs: PictureSigns, count: int) -> PictureSigns:
     """Keep at most `count` frames, evenly spread over the clip."""
     return signs[np.linspace(0, len(signs) - 1, min(count, len(signs)), dtype=np.intp)]
 
 
-def main(videos: Path, clips: Path, clip: Path | None, clip_frames: int, method: Method, device: Device) -> None:
+def main(
+    videos: Path, clips: Path, clip: Path | None, clip_frames: int, method: MatchingMethod, device: Device
+) -> None:
     """Index whole videos, then trace one `clip`, or count how many damaged ones find their source."""
     paths = sorted(videos.glob("*.webm"))
-    executor, index = init_index(device)
+    executor, index = open_picture_index(device)
     packed: dict[int, nk.PackedMatrix] = {}
     seconds: list[float] = []
     # PyAV filters under the interpreter's lock, so threads would wait for each other
     with ProcessPoolExecutor() as readers, ThreadPoolExecutor() as checkers:
-        for video, signs in enumerate(readers.map(partial(read_signs, views=VIEWS), paths)):
-            seconds.append(len(signs) / len(VIEWS) / FRAMES_PER_SECOND)
-            if is_held_out(video):
+        for video, signs in enumerate(readers.map(partial(read_pictures_of_file, filters=PICTURE_FILTERS), paths)):
+            seconds.append(len(signs) / len(PICTURE_FILTERS) / FRAMES_PER_SECOND)
+            if is_held_out_video(video):
                 continue
             packed[video] = nk.dots_pack(signs)
             index.insert(np.full(len(signs), video, dtype=np.int64), signs)
@@ -313,36 +315,38 @@ def main(videos: Path, clips: Path, clip: Path | None, clip_frames: int, method:
             executor.drain()
         if device == "gpu":
             # Still scenes repeat one picture, and the GPU leaves such groups cut off from the graph
-            for _ in range(REFINEMENTS):
+            for _ in range(GRAPH_REFINEMENTS):
                 index.refine()
-        match = MATCHERS[method]
+        match_clips = CLIP_MATCHERS[method]
 
         if clip is not None:
-            answer = match(index, [pick_frames(read_signs(clip, VIEWS[:1]), clip_frames)])[0]
-            verdict = "Cut from" if answer.trusted else "Unsure, but closest to"
-            print(f"{verdict} https://commons.wikimedia.org/?curid={paths[answer.key].stem}")
+            match = match_clips(index, [pick_frames(read_pictures_of_file(clip, PICTURE_FILTERS[:1]), clip_frames)])[0]
+            verdict = "Cut from" if match.is_trusted else "Unsure, but closest to"
+            print(f"{verdict} https://commons.wikimedia.org/?curid={paths[match.closest_video].stem}")
             return
         if not clips.exists():
-            for damage in DAMAGES:
+            for damage in CLIP_DAMAGES:
                 (clips / damage).mkdir(parents=True)
             list(readers.map(partial(write_clips, directory=clips), paths, seconds))
 
-        # The other half of the videos only served to pick `LEAST_LEAD`
+        # The other half of the videos only served to pick `MIN_SCORE_LEAD`
         scored = [video for video in range(len(paths)) if video % 8 >= 4]
         sources = [video for video in scored for _ in range(CLIPS_PER_VIDEO)]
         names = [f"{paths[video].stem}-{number}.mp4" for video in scored for number in range(CLIPS_PER_VIDEO)]
-        same = 0
+        agreed = 0
         print(f"{'Damage':<16}{'Ranked first':>14}{'And trusted':>14}{'False alarms':>14}")
-        for damage in DAMAGES:
-            signs = readers.map(partial(read_signs, views=VIEWS[:1]), [clips / damage / name for name in names])
+        for damage in CLIP_DAMAGES:
+            signs = readers.map(
+                partial(read_pictures_of_file, filters=PICTURE_FILTERS[:1]), [clips / damage / name for name in names]
+            )
             damaged = [pick_frames(clip_signs, clip_frames) for clip_signs in signs]
-            answers = match(index, damaged)
+            clip_matches = match_clips(index, damaged)
             executor.drain()
-            print_scores(damage, sources, answers)
-            closest = checkers.map(partial(find_closest, packed), damaged)
-            same += sum(answer.key == video for answer, video in zip(answers, closest, strict=True))
-    total = len(sources) * len(DAMAGES)
-    print(f"Agrees with an exact MaxSim on {same / total:.1%} of {total} clips")
+            print_damage_scores(damage, sources, clip_matches)
+            closest = checkers.map(partial(find_closest_video_exactly, packed), damaged)
+            agreed += sum(match.closest_video == video for match, video in zip(clip_matches, closest, strict=True))
+    total = len(sources) * len(CLIP_DAMAGES)
+    print(f"Agrees with an exact MaxSim on {agreed / total:.1%} of {total} clips")
 
 
 if __name__ == "__main__":
@@ -351,6 +355,8 @@ if __name__ == "__main__":
     parser.add_argument("--clips", type=Path, default=Path("clips"), help="directory to keep the damaged clips in")
     parser.add_argument("--clip", type=Path, help="video file to trace, instead of scoring the damaged clips")
     parser.add_argument("--clip-frames", type=int, default=100, help="most frames of a clip to compare")
-    parser.add_argument("--method", choices=get_args(Method), default="maxsim", help="how frames agree on a video")
+    parser.add_argument(
+        "--method", choices=get_args(MatchingMethod), default="maxsim", help="how frames agree on a video"
+    )
     parser.add_argument("--device", choices=get_args(Device), default="cpu", help="where to search")
     main(**vars(parser.parse_args()))
