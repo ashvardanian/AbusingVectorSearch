@@ -38,21 +38,22 @@ Never repeated, strangest first:
 - __The index__ is a [USearch](https://github.com/unum-cloud/USearch) graph, which finds the closest earlier line without comparing to all of them.
 
 [StringZilla](https://github.com/ashvardanian/StringZilla) masks all lines that have arrived in one pass over their text, then splits and hashes their words together.
-Each line then searches the index before it is inserted, so the log is read once, in order, and `tail -f` works too:
+Each masked line that was never seen then searches the index before it is inserted, so the log is read once, in order, and `tail -f` works too:
 
 ```python
-encoded = self.memory.encode(lines)
-for line in range(len(lines)):
-    group, distance = self.memory.closest(encoded[line : line + 1])
+encoded = self.memory.encode(sz.Strings(lines[int(line)] for line in unseen))
+for row, line in enumerate(unseen):
+    group, distance = self.memory.closest(encoded[row : row + 1])
     if distance > self.threshold:
         group = self.groups
         self.groups += 1
     if distance > 0:
-        self.memory.insert(encoded[line : line + 1], group)
+        self.memory.insert(encoded[row : row + 1], group)
+    self.seen[hashes[line]] = group
 ```
 
 The number of the group is the key, and many lines may share a key, so the closest match answers with a group right away.
-Exact repeats aren't stored, so the index grows with the variety of a log rather than its length.
+Exact repeats take their group from a dictionary, so the index only sees the variety of a log rather than its length.
 
 Three more methods show what each choice is worth:
 
@@ -73,12 +74,12 @@ I picked the words and the thresholds on half of the systems, and the table belo
 
 | Lines are grouped if they are … | Accuracy |  Rare caught | False alarms | Lines per second |
 | :------------------------------ | -------: | -----------: | -----------: | ---------------: |
-| Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        5,018,296 |
-| Equal with words masked         |    66.0% |   297 of 298 |         38.6 |        6,536,278 |
-| Close by `bits-graph`           |    72.7% |   287 of 298 |          3.6 |           86,868 |
-| Close by `bits-scan`            |    72.7% |   287 of 298 |      __3.5__ |          410,595 |
-| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |          280,862 |
-| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |           24,516 |
+| Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        6,382,872 |
+| Equal with words masked         |    66.0% |   297 of 298 |         38.6 |        7,754,129 |
+| Close by `bits-graph`           |    72.7% |   287 of 298 |      __3.5__ |          394,184 |
+| Close by `bits-scan`            |    72.7% |   287 of 298 |      __3.5__ |        2,356,811 |
+| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |        1,942,062 |
+| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |          107,098 |
 | Grouped by Drain ¹              |    84.0% |            … |            … |                … |
 
 > ¹ [Published by its authors](https://github.com/logpai/logparser/blob/main/logparser/Drain/README.md), not rerun here, with expressions and thresholds tuned for each system.
@@ -96,7 +97,7 @@ I picked the words and the thresholds on half of the systems, and the table belo
   Logs repeat themselves so much that few distinct lines are left to compare, and the exact scan is faster.
   The graph only pays off once a log has tens of thousands of distinct lines, and then it may miss the closest one.
 
-Only the search goes line by line, as each line must be remembered before the next.
+Only the search goes line by line, as each new line must be remembered before the next.
 
 ## Running It
 

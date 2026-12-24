@@ -270,22 +270,24 @@ class Grouper:
     def __init__(self, memory: Memory, threshold: float) -> None:
         """Start with no groups, and open one for each line further than the threshold from all before it."""
         self.memory, self.threshold, self.groups = memory, threshold, 0
+        self.seen: dict[Any, int] = {sz.hash(""): -1}
 
     def place(self, lines: sz.Strings) -> Placements:
         """Let every masked line join the group of the closest line so far, or open a new group."""
-        placed = Placements(np.full(len(lines), -1), np.zeros(len(lines)))
-        encoded = self.memory.encode(lines)
-        for line, text in enumerate(lines):
-            if not text:
-                continue
-            group, distance = self.memory.closest(encoded[line : line + 1])
+        hashes, distances = hash_all(lines), np.zeros(len(lines))
+        _, first, copies = np.unique(hashes, return_index=True, return_inverse=True)
+        unseen = [line for line in np.sort(first) if hashes[line] not in self.seen]
+        encoded = self.memory.encode(sz.Strings(lines[int(line)] for line in unseen))
+        for row, line in enumerate(unseen):
+            group, distance = self.memory.closest(encoded[row : row + 1])
             if distance > self.threshold:
                 group = self.groups
                 self.groups += 1
             if distance > 0:
-                self.memory.insert(encoded[line : line + 1], group)
-            placed.groups[line], placed.distances[line] = group, distance
-        return placed
+                self.memory.insert(encoded[row : row + 1], group)
+            self.seen[hashes[line]], distances[line] = group, distance
+        groups = np.fromiter((self.seen[text] for text in hashes[first]), dtype=np.int64, count=len(first))
+        return Placements(groups[copies], distances)
 
 
 @dataclass
