@@ -137,7 +137,7 @@ The first run then spends a few minutes on cutting and damaging clips, and later
 
 ```sh
 uv run clips.py
-uv run clips.py --method votes --clip-frames 2
+uv run clips.py --method votes --frames-per-clip 2
 uv run clips.py --clip viral.mp4
 ```
 

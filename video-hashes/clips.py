@@ -24,7 +24,7 @@ Author: Ash Vardanian
 Date: December 23, 2026
 """
 
-from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, ArgumentTypeError
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -55,9 +55,6 @@ MatchingMethod = Literal["maxsim", "votes"]
 
 Device = Literal["cpu", "gpu"]
 """Processors that can hold and search the index."""
-
-FRAMES_PER_SECOND = 4
-"""Sampling rate, as neighboring frames of a video look alike."""
 
 PICTURE_SIDE = 8
 """Pictures are squares of gray pixels."""
@@ -161,12 +158,12 @@ def filter_frame(graph: Graph, frame: VideoFrame | None) -> Iterator[VideoFrame]
             yield graph.vpull()
 
 
-def read_pictures_of_file(path: Path, filters: Sequence[str]) -> PictureSigns:
+def read_pictures_of_file(path: Path, filters: Sequence[str], frames_per_second: int) -> PictureSigns:
     """Compare neighboring pixels in one tiny picture per filter of every sampled frame."""
     shrink = f"scale={PICTURE_SIDE}:{PICTURE_SIDE}:flags=area"
     with av.open(path) as video:
         stream = video.streams.video[0]
-        sampler = open_filter_graph(stream, f"fps={FRAMES_PER_SECOND}")
+        sampler = open_filter_graph(stream, f"fps={frames_per_second}")
         shrinkers = [open_filter_graph(stream, f"format=gray,{crop},{shrink}") for crop in filters]
         pictures = [
             picture.to_ndarray()
@@ -296,17 +293,25 @@ def pick_frames(signs: PictureSigns, count: int) -> PictureSigns:
 
 
 def main(
-    videos: Path, clips: Path, clip: Path | None, clip_frames: int, method: MatchingMethod, device: Device
+    videos: Path,
+    clips: Path,
+    clip: Path | None,
+    frames_per_second: int,
+    frames_per_clip: int,
+    method: MatchingMethod,
+    device: Device,
 ) -> None:
     """Index whole videos, then trace one `clip`, or count how many damaged ones find their source."""
     paths = sorted(videos.glob("*.webm"))
+    read_video = partial(read_pictures_of_file, filters=PICTURE_FILTERS, frames_per_second=frames_per_second)
+    read_clip = partial(read_pictures_of_file, filters=PICTURE_FILTERS[:1], frames_per_second=frames_per_second)
     executor, index = open_picture_index(device)
     packed: dict[int, nk.PackedMatrix] = {}
     seconds: list[float] = []
     # PyAV filters under the interpreter's lock, so threads would wait for each other
     with ProcessPoolExecutor() as readers, ThreadPoolExecutor() as checkers:
-        for video, signs in enumerate(readers.map(partial(read_pictures_of_file, filters=PICTURE_FILTERS), paths)):
-            seconds.append(len(signs) / len(PICTURE_FILTERS) / FRAMES_PER_SECOND)
+        for video, signs in enumerate(readers.map(read_video, paths)):
+            seconds.append(len(signs) / len(PICTURE_FILTERS) / frames_per_second)
             if is_held_out_video(video):
                 continue
             packed[video] = nk.dots_pack(signs)
@@ -320,7 +325,7 @@ def main(
         match_clips = CLIP_MATCHERS[method]
 
         if clip is not None:
-            match = match_clips(index, [pick_frames(read_pictures_of_file(clip, PICTURE_FILTERS[:1]), clip_frames)])[0]
+            match = match_clips(index, [pick_frames(read_clip(clip), frames_per_clip)])[0]
             verdict = "Cut from" if match.is_trusted else "Unsure, but closest to"
             print(f"{verdict} https://commons.wikimedia.org/?curid={paths[match.closest_video].stem}")
             return
@@ -336,10 +341,8 @@ def main(
         agreed = 0
         print(f"{'Damage':<16}{'Ranked first':>14}{'And trusted':>14}{'False alarms':>14}")
         for damage in CLIP_DAMAGES:
-            signs = readers.map(
-                partial(read_pictures_of_file, filters=PICTURE_FILTERS[:1]), [clips / damage / name for name in names]
-            )
-            damaged = [pick_frames(clip_signs, clip_frames) for clip_signs in signs]
+            signs = readers.map(read_clip, [clips / damage / name for name in names])
+            damaged = [pick_frames(clip_signs, frames_per_clip) for clip_signs in signs]
             clip_matches = match_clips(index, damaged)
             executor.drain()
             print_damage_scores(damage, sources, clip_matches)
@@ -349,12 +352,24 @@ def main(
     print(f"Agrees with an exact MaxSim on {agreed / total:.1%} of {total} clips")
 
 
+def parse_positive_number(text: str) -> int:
+    """Read a whole number above zero from the command line."""
+    if not text.isdecimal() or int(text) == 0:
+        raise ArgumentTypeError(f"needs a whole number above zero, not {text}")
+    return int(text)
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description="Find sources of video clips", formatter_class=ArgumentDefaultsHelpFormatter)
     parser.add_argument("--videos", type=Path, default=Path("videos"), help="directory with the videos")
     parser.add_argument("--clips", type=Path, default=Path("clips"), help="directory to keep the damaged clips in")
     parser.add_argument("--clip", type=Path, help="video file to trace, instead of scoring the damaged clips")
-    parser.add_argument("--clip-frames", type=int, default=100, help="most frames of a clip to compare")
+    parser.add_argument(
+        "--frames-per-second", type=parse_positive_number, default=4, help="frames to sample from videos and clips"
+    )
+    parser.add_argument(
+        "--frames-per-clip", type=parse_positive_number, default=100, help="most frames of a clip to compare"
+    )
     parser.add_argument(
         "--method", choices=get_args(MatchingMethod), default="maxsim", help="how frames agree on a video"
     )
