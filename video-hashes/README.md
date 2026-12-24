@@ -18,7 +18,8 @@ A __perceptual hash__ is a short fingerprint of what a picture looks like.
 An ordinary hash changes completely when one pixel does, while this one barely changes when the picture is resized, compressed or brightened.
 Ours is a __difference hash__: shrink a frame to 8x8 gray pixels, and note whether each pixel is darker or brighter than its neighbors.
 
-FFmpeg does nearly all of it, from decoding and sampling to shrinking, and streams the tiny pictures as raw bytes:
+FFmpeg does nearly all of it, from decoding and sampling to shrinking.
+We call its libraries through PyAV, with the same filters as in this command:
 
 ```sh
 ffmpeg -i video.webm -vf "fps=4,format=gray,scale=8:8:flags=area" -f rawvideo -
@@ -61,7 +62,8 @@ A real source is far ahead of every other video, while the best of many wrong on
 As a baseline, `--method votes` lets every frame vote for the video of its nearest frame.
 A vote throws away how close the frame was, and how well it fits every other video.
 
-FFmpeg decodes, crops and shrinks the videos, and makes the damaged clips.
+[PyAV](https://github.com/PyAV-Org/PyAV) decodes, crops and shrinks the videos with FFmpeg's libraries, and makes the damaged clips.
+Every core reads its own video in a separate process, and USearch indexes each video as soon as it is ready.
 USearch searches, and NumKong multiplies every clip by all pictures, for an exact MaxSim to check the answers.
 Neither method looks at the order of the frames, although a real source shows them in the same order as the clip.
 
@@ -74,11 +76,11 @@ Clips of the videos left out should match nothing, so any answer we trust there 
 | :------------- | -----------: | ----------: | -----------: |
 | only cut       |       100.0% |       99.1% |         0.0% |
 | compressed     |       100.0% |       98.7% |         0.0% |
-| captioned      |       100.0% |       98.2% |         0.0% |
-| 1.5x faster    |       100.0% |       99.1% |         0.0% |
+| captioned      |        99.6% |       95.1% |         0.0% |
+| 1.5x faster    |       100.0% |       98.7% |         0.0% |
 | 1.5x slower    |       100.0% |       99.1% |         0.0% |
 | cropped        |        99.6% |       93.8% |         0.0% |
-| all but slower |        97.3% |       84.0% |         0.0% |
+| all but slower |        96.9% |       84.9% |         0.0% |
 
 > 225 clips of indexed videos per row, and 75 of videos left out for the false alarms.
 > The needed lead over the runner-up was picked on another half of the videos.
@@ -93,10 +95,10 @@ They replace an older hash, which kept 64 bits of the slowest waves in a picture
 
 | Every frame is indexed      | Bytes per frame | Cropped | All but slower |
 | :-------------------------- | --------------: | ------: | -------------: |
-| whole, as 64 waves          |              64 |   72.9% |          59.6% |
-| whole, as 112 signs         |             112 |   82.2% |          76.0% |
-| with 5 crops, as 64 waves   |             384 |   97.8% |          94.2% |
-| with 5 crops, as 112 signs  |             672 |   99.6% |          98.7% |
+| whole, as 64 waves          |              64 |   71.1% |          64.4% |
+| whole, as 112 signs         |             112 |   82.7% |          77.8% |
+| with 5 crops, as 64 waves   |             384 |   97.8% |          96.0% |
+| with 5 crops, as 112 signs  |             672 |   99.6% |          96.9% |
 
 > Ranked first by an exact MaxSim, over the same 225 clips per column.
 
@@ -107,11 +109,11 @@ This is how they do on the hardest clips, all but slower, when only a few frames
 
 | Frames per clip | Ranked first, MaxSim | Ranked first, votes | False alarms, MaxSim | False alarms, votes |
 | --------------: | -------------------: | ------------------: | -------------------: | ------------------: |
-|               1 |                78.7% |               78.7% |                 4.0% |              100.0% |
-|               2 |                93.8% |               80.0% |                 1.3% |                4.0% |
-|               4 |                96.4% |               91.1% |                 0.0% |               32.0% |
-|               8 |                97.3% |               93.8% |                 1.3% |               58.7% |
-|             all |                97.3% |               94.7% |                 0.0% |               81.3% |
+|               1 |                81.3% |               77.8% |                 5.3% |              100.0% |
+|               2 |                92.0% |               79.6% |                 0.0% |                5.3% |
+|               4 |                95.1% |               88.9% |                 0.0% |               29.3% |
+|               8 |                97.3% |               94.2% |                 0.0% |               57.3% |
+|             all |                96.9% |               96.9% |                 0.0% |               73.3% |
 
 With one frame there is nothing to add up, so both do about the same.
 With two, votes often tie, while MaxSim still knows which video fits both frames better.
@@ -121,7 +123,8 @@ The graph finds the same video as an exact MaxSim on nearly all clips, and pays 
 
 ## Running It
 
-You need [uv](https://docs.astral.sh/uv/), FFmpeg, and a compiler with C++23 support, as USearch builds from source.
+You need [uv](https://docs.astral.sh/uv/) and a compiler with C++23 support, as USearch builds from source.
+PyAV brings its own FFmpeg.
 
 First, download 200 videos of 20 seconds to 3 minutes from the [Media of the Day](https://commons.wikimedia.org/wiki/Category:Media_of_the_day) on Wikimedia Commons.
 They take 432 MB, and about 40 minutes, as Wikimedia limits the rate:
@@ -130,7 +133,7 @@ They take 432 MB, and about 40 minutes, as Wikimedia limits the rate:
 uv run download.py
 ```
 
-The first run then spends about 3 minutes on cutting and damaging clips, and later ones reuse them:
+The first run then spends a few minutes on cutting and damaging clips, and later ones reuse them:
 
 ```sh
 uv run clips.py
