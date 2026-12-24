@@ -24,7 +24,7 @@ numkong = { git = "https://github.com/ashvardanian/NumKong", rev = "bf8e5a69e8fd
 usearch = { git = "https://github.com/unum-cloud/USearch", rev = "1f1b957281b13b7859bf2ea44f55a82ef25f9586" }
 
 [tool.uv.extra-build-variables]
-numkong = { NUMKONG_FAMILIES = "geospatial", NUMKONG_DTYPES = "f64" }
+numkong = { NUMKONG_FAMILIES = "geospatial;reduce", NUMKONG_DTYPES = "f32;f64" }
 usearch = { USEARCH_DENSE_DTYPES = "", USEARCH_GEOSPATIAL_RELATIONS = "near;visible;seen" }
 
 [tool.pyright]
