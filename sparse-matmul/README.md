@@ -22,6 +22,7 @@ Each dimension can be sparse, and every library skips other parts of it:
 | NumKong, dense                   | All            | All               | All           | `matmul.py`  |
 | USearch, dense                   | All            | __Closest found__ | All           | `matmul.py`  |
 | USearch, dense, on SSDs          | All            | __Closest found__ | All           | `matmul.c99` |
+| USearch, dense, on SSDs          | All            | __Closest found__ | All           | `matmul.f90` |
 | USearch, NumKong's sparse dot    | All            | __Closest found__ | __Non-zeros__ | `matmul.cpp` |
 | Gustavson's algorithm            | All            | __Sharing K__     | __Non-zeros__ | `matmul.cpp` |
 | MKL, cuSPARSE, GraphBLAS: SpGEMM | All            | __Sharing K__     | __Non-zeros__ | …            |
@@ -124,7 +125,7 @@ A softer softmax spreads its weight over many more rows, and no short walk can s
 
 ## Matrices on SSDs
 
-`matmul.c99` keeps `B` on an SSD, so it can be larger than memory.
+`matmul.c99` and `matmul.f90` keep `B` on an SSD, so it can be larger than memory.
 The first command links the rows of `B` into graphs, one after another, and saves each with a copy of its rows.
 The second one walks them, so it only reads the rows on the way, while a dense product has to read all of `B`:
 
@@ -142,6 +143,9 @@ usearch_dense_multiply(&(usearch_dense_multiply_t) {.index = index,
                                                     .arena = arena,
                                                     .expansion_factor = 256});
 ```
+
+Fortran makes the same calls through `usearch.f90`, a module that describes the C interface of USearch.
+Both programs take the same arguments, share their files, and are equally fast and accurate.
 
 These are the same 10 million images, for different numbers of texts:
 
@@ -176,7 +180,7 @@ The graph also has to be linked first, and only then does it need little memory:
 
 Larger matrices are split into graphs of 10 million rows, so linking never takes more memory than that.
 Every walk then visits all of the graphs, which takes longer.
-If your rows are longer, or your memory is smaller, lower `rows_per_part_k` at the top of the program.
+If your rows are longer, or your memory is smaller, lower `rows_per_part_k` at the top of either program.
 
 ## Sparse Rows
 
@@ -261,11 +265,12 @@ Use `--left` and `--right` to multiply your own files in the same format, and `-
 
 ## Running on SSDs
 
-You need the same tools as for C++, and OpenMP.
-CMake skips the program your compilers can't build, and says so.
-It runs on Linux and macOS, though only small matrices were tried on macOS, and Windows is untested.
+You need the same tools as for C++, and OpenMP for both languages.
+Fortran is optional, and was tested with GFortran 16.2 and Flang 23.1.
+CMake skips the programs your compilers can't build, and says so.
+Both run on Linux and macOS, though only small matrices were tried on macOS, and Windows is untested.
 
-It reads `f16` or `bf16`, so convert the images and texts that you downloaded for Python, with `uv run --no-project --with numpy python`:
+Both read `f16` or `bf16`, so convert the images and texts that you downloaded for Python, with `uv run --no-project --with numpy python`:
 
 ```python
 import numpy as np
@@ -285,6 +290,8 @@ build/matmul_c99 build base.10M.f16.bin 10000000 f16 base.10M.safegraphs.json
 build/matmul_c99 multiply query.10K.f16.bin 1000 f16 base.10M.safegraphs.json result.fbin
 ```
 
+For Fortran, replace `matmul_c99` with `matmul_fortran`.
 The compiler of macOS comes without OpenMP, so install it with `brew install libomp`, and add `-D OpenMP_ROOT=$(brew --prefix libomp)` to the first command.
+GFortran comes with `brew install gcc`.
 
 Read more in the article on [abusing vector search](https://ashvardanian.com/posts/abusing-vector-search/), or about the engine at https://www.unum.cloud/engines/usearch.

@@ -1,3 +1,6 @@
 # GitHub's linguist and diffs know C, but not our extensions for its standards
 *.c23 linguist-language=C diff=cpp
 *.c99 linguist-language=C diff=cpp
+
+# Diffs name the subroutine that changed, not just the program around it
+*.f90 diff=fortran
