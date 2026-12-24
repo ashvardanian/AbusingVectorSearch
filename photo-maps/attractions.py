@@ -91,7 +91,7 @@ class Grid:
 
     def __init__(self, path: str) -> None:
         """Resample a GeoTIFF file from its national projection."""
-        with rasterio.open(path) as file:
+        with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"), rasterio.open(path) as file:
             west, south, east, north = transform_bounds(file.crs, "EPSG:4326", *file.bounds)
             self.row_step, self.column_step = CELL_DEGREES, CELL_DEGREES / np.cos(np.radians((south + north) / 2))
             self.north, self.west = north - self.row_step / 2, west + self.column_step / 2
