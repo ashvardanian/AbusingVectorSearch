@@ -90,9 +90,6 @@ NON_TACTICAL_THEMES = [
 NEIGHBORS_PER_QUERY = 10
 """How many neighbors of every query are scored."""
 
-CANDIDATES_PER_QUERY = 128
-"""How many candidates a search keeps, sparing some for the puzzles from the game of the query."""
-
 GRAPH_CONNECTIVITY = 32
 """How many neighbors the graph links every board to."""
 
@@ -289,7 +286,9 @@ def places_from_other_games(puzzles: Puzzles, queries: Puzzles, rows: NDArray[np
     return np.argsort(same, axis=1, stable=True)[:, :NEIGHBORS_PER_QUERY]
 
 
-def rank_puzzles_by_overlap(metric: Metric, puzzles: Puzzles, queries: Puzzles, executor: Executor) -> list[Ranking]:
+def rank_puzzles_by_overlap(
+    metric: Metric, puzzles: Puzzles, queries: Puzzles, expansion: int, executor: Executor
+) -> list[Ranking]:
     """Index all puzzles, and rank them for every query by a scan and by the graph."""
     boards, wanted = (part.pieces if metric == Metric.PIECE_OVERLAP else part.attacks for part in (puzzles, queries))
     index = DenseIndex.init_ram(
@@ -309,10 +308,10 @@ def rank_puzzles_by_overlap(metric: Metric, puzzles: Puzzles, queries: Puzzles, 
     for search, traversal in (("exact scan", Traversal.SCAN), ("graph walk", Traversal.WALK)):
         start = perf_counter()
         matches = index.on(executor).search(
-            wanted, CANDIDATES_PER_QUERY, dtype=Scalar.U1X8, expansion_factor=CANDIDATES_PER_QUERY, traversal=traversal
+            wanted, expansion, dtype=Scalar.U1X8, expansion_factor=expansion, traversal=traversal
         )
         seconds = perf_counter() - start
-        if np.asarray(matches.counts).min() < CANDIDATES_PER_QUERY:
+        if np.asarray(matches.counts).min() < expansion:
             raise SystemExit(f"The {search} found too few puzzles")
         rows = keys_to_integers(matches.keys).astype(np.intp)
         places = places_from_other_games(puzzles, queries, rows)
@@ -327,7 +326,7 @@ def rank_puzzles_by_overlap(metric: Metric, puzzles: Puzzles, queries: Puzzles, 
 
 def rank_puzzles_randomly(puzzles: Puzzles, queries: Puzzles) -> Ranking:
     """Draw puzzles from other games for every query."""
-    rows = np.random.default_rng(0).integers(len(puzzles.table), size=(len(queries.table), CANDIDATES_PER_QUERY))
+    rows = np.random.default_rng(0).integers(len(puzzles.table), size=(len(queries.table), 2 * NEIGHBORS_PER_QUERY))
     places = places_from_other_games(puzzles, queries, rows)
     return Ranking("random pairs", np.take_along_axis(rows, places, axis=1), 0.0, 0.0)
 
@@ -375,6 +374,11 @@ def print_example(puzzles: Puzzles, queries: Puzzles, last: Ranking) -> None:
         print(f"  https://lichess.org/training/{puzzle['PuzzleId']}: {puzzle['Themes']}")
 
 
+def parse_metrics(names: str) -> list[Metric]:
+    """Read the names of metrics, separated by commas."""
+    return [Metric(name) for name in names.split(",")]
+
+
 def main() -> None:
     """Compare the metrics on puzzles that aren't indexed."""
     parser = ArgumentParser(
@@ -387,15 +391,17 @@ def main() -> None:
     )
     parser.add_argument(
         "--metric",
-        nargs="+",
-        choices=[metric.value for metric in Metric],
-        default=[metric.value for metric in Metric],
-        help="Metrics to compare, the first being the baseline",
+        type=parse_metrics,
+        default="piece-overlap,attack-overlap",
+        help="Metrics, baseline first: piece-overlap, attack-overlap",
     )
+    parser.add_argument("--expansion", type=int, default=512, help="Puzzles a search keeps in sight per query")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     arguments = parser.parse_args()
-    if arguments.count < CANDIDATES_PER_QUERY or arguments.queries < 1 or arguments.threads < 0:
-        parser.error(f"Expected at least {CANDIDATES_PER_QUERY} puzzles, one query and no negative threads")
+    if not NEIGHBORS_PER_QUERY <= arguments.expansion <= arguments.count:
+        parser.error(f"--expansion must be at least {NEIGHBORS_PER_QUERY}, and at most --count")
+    if arguments.queries < 1 or arguments.threads < 0:
+        parser.error("Expected at least one query and no negative threads")
 
     if arguments.threads:
         nb.set_num_threads(arguments.threads)
@@ -406,8 +412,8 @@ def main() -> None:
     with Executor.for_ram(threads=arguments.threads) as executor:
         rankings = [
             ranking
-            for value in arguments.metric
-            for ranking in rank_puzzles_by_overlap(Metric(value), puzzles, queries, executor)
+            for metric in arguments.metric
+            for ranking in rank_puzzles_by_overlap(metric, puzzles, queries, arguments.expansion, executor)
         ]
     print_tactic_scores(puzzles, queries, rankings)
     print_example(puzzles, queries, rankings[-2])

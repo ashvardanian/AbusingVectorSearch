@@ -39,12 +39,6 @@ const GPU_VENDORS_BY_PREFIX: [(&str, us::GPUVendor); 3] =
 /// About a year of trading.
 const WINDOW_DAYS: usize = 256;
 
-/// Longest delay, in trading days, between a leader and its follower.
-const MAX_DELAY_DAYS: usize = 5;
-
-/// Trading days a company must be listed for, enough for the returns of two delayed windows.
-const PRICES_PER_COMPANY: usize = 2 * WINDOW_DAYS + MAX_DELAY_DAYS + 1;
-
 /// Company whose trading days all others must share.
 const CALENDAR_TICKER: &str = "AAPL";
 
@@ -85,6 +79,12 @@ enum TraversalName {
     Scan,
 }
 
+/// Parses a delay from the command line, no longer than the window it shifts.
+fn parse_delay_days(text: &str) -> Result<usize, String> {
+    let days = text.parse().ok().filter(|days| (1..=WINDOW_DAYS).contains(days));
+    days.ok_or_else(|| format!("needs a whole number of days from 1 to {WINDOW_DAYS}, not {text}"))
+}
+
 /// Expose twin holdings.
 #[derive(Parser)]
 struct Arguments {
@@ -94,6 +94,9 @@ struct Arguments {
     /// Table with industries of tickers
     #[arg(long, default_value = "equities.csv")]
     equities: PathBuf,
+    /// Longest delay between a leader and its follower
+    #[arg(long, default_value = "5", value_parser = parse_delay_days, allow_negative_numbers = true)]
+    max_delay_days: usize,
     /// Where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1
     #[arg(long, default_value = "cpu")]
     devices: String,
@@ -227,7 +230,7 @@ fn fill_closes_on_calendar(text: &[u8], calendar: &[&[u8]], row: &mut [f32]) -> 
 /// Tells if a price has no zeros and moved often enough, as a constant one has no correlation.
 fn is_price_moving(row: &[f32]) -> bool {
     let changes = row.windows(2).filter(|pair| pair[0] != pair[1]).count();
-    row.iter().all(|price| *price > 0.0) && changes > PRICES_PER_COMPANY / 2
+    row.iter().all(|price| *price > 0.0) && changes > row.len() / 2
 }
 
 /// Fills one matrix with the prices of all companies that traded on every day of the calendar.
@@ -237,21 +240,24 @@ fn load_price_history(
     companies: Vec<Company>,
     pool: &mut fu::ThreadPool,
 ) -> AnyResult<PriceHistory> {
-    let mut prices = nk::Matrix::<f32>::zeros(&[companies.len(), PRICES_PER_COMPANY])?;
-    let (rows, _) = prices.as_mut_slice().as_chunks_mut::<PRICES_PER_COMPANY>();
-    rows.into_par_iter().with_schedule(pool, DynamicScheduler).for_each_fallible(|row, company, _| {
+    let days = calendar.len();
+    let mut prices = nk::Matrix::<f32>::zeros(&[companies.len(), days])?;
+    let mut rows: Vec<&mut [f32]> = prices.as_mut_slice().chunks_exact_mut(days).collect();
+    let rows = rows.as_mut_slice().into_par_iter().with_schedule(pool, DynamicScheduler);
+    rows.for_each_fallible(|row, company, _| {
         let text = map_file(&stocks.join(&companies[company].ticker).with_added_extension("csv"))?;
         fill_closes_on_calendar(&text, calendar, row)
     })??;
 
     let mut listed = Vec::with_capacity(companies.len());
     for (row, company) in companies.into_iter().enumerate() {
-        if is_price_moving(&rows[row]) {
-            rows[listed.len()] = rows[row];
+        let row = row * days..(row + 1) * days;
+        if is_price_moving(&prices.as_slice()[row.clone()]) {
+            prices.as_mut_slice().copy_within(row, listed.len() * days);
             listed.push(company);
         }
     }
-    prices.resize(&[listed.len(), PRICES_PER_COMPANY])?;
+    prices.resize(&[listed.len(), days])?;
     Ok(PriceHistory { companies: listed, prices })
 }
 
@@ -567,7 +573,7 @@ fn compare_price_views(
     println!("{:<34}{:>10}{:>10}{:>10}", "Same industry among 10 neighbors", "NumKong", "USearch", "Recall");
     println!("{:<34}{chance:>9.1}%{chance:>9.1}%", "Random pairs");
 
-    let year = view_window_prices(&history.prices, PRICES_PER_COMPANY)?;
+    let year = view_window_prices(&history.prices, history.prices.shape()[1])?;
     let mut rows = nk::Matrix::<f32>::zeros(ranks.shape())?;
     let mut narrowed = nk::Matrix::<nk::bf16>::zeros(ranks.shape())?;
     let mut products = allocate_product_block(history.companies.len())?;
@@ -586,8 +592,12 @@ fn compare_price_views(
 }
 
 /// Prints how correlated the best leaders and followers of one year remain in the next one.
-fn compare_trading_delays(prices: &nk::Matrix<f32>, next_followers: &nk::Matrix<i8>) -> AnyResult<()> {
-    let (next_end, end) = (PRICES_PER_COMPANY, PRICES_PER_COMPANY - WINDOW_DAYS);
+fn compare_trading_delays(
+    prices: &nk::Matrix<f32>,
+    next_followers: &nk::Matrix<i8>,
+    max_delay_days: usize,
+) -> AnyResult<()> {
+    let (next_end, end) = (prices.shape()[1], prices.shape()[1] - WINDOW_DAYS);
     let shape = next_followers.shape();
     let mut returns = nk::Matrix::<f32>::zeros(shape)?;
     let [mut followers, mut leaders] = [nk::Matrix::<i8>::zeros(shape)?, nk::Matrix::<i8>::zeros(shape)?];
@@ -597,7 +607,7 @@ fn compare_trading_delays(prices: &nk::Matrix<f32>, next_followers: &nk::Matrix<
     rank_window_without_market(prices, end, &mut returns, &mut followers)?;
     let packed = nk::DotsPackedMatrix::new(&followers)?;
     println!("\n{:<36}{:>10}{:>10}", "Rank correlation of 10 best matches", "That year", "Next year");
-    for delay in 0..=MAX_DELAY_DAYS {
+    for delay in 0..=max_delay_days {
         // Without a delay, both years are already ranked
         let (leaders, next_leaders) = if delay == 0 {
             (&followers, next_followers)
@@ -653,7 +663,7 @@ fn ask_for_portfolio(companies: &[Company]) -> AnyResult<Option<Vec<usize>>> {
 
 /// Prints how many unrelated stocks would swing as much as the average of all holdings.
 fn print_portfolio_diversity(held: &[usize], history: &PriceHistory) -> AnyResult<()> {
-    let year = view_window_prices(&history.prices, PRICES_PER_COMPANY)?;
+    let year = view_window_prices(&history.prices, history.prices.shape()[1])?;
     let (mut returns, mut average) = ([0.0_f32; WINDOW_DAYS], [0.0_f64; WINDOW_DAYS]);
     for row in held {
         fill_normalized_returns(year.slice((*row, ..))?.as_contiguous_slice().ok_or(NOT_CONTIGUOUS)?, &mut returns)?;
@@ -713,16 +723,18 @@ fn print_closest_stocks(
 }
 
 fn main() -> AnyResult<()> {
-    let Arguments { stocks, equities, devices, traversal, threads } = Arguments::parse();
+    let Arguments { stocks, equities, max_delay_days, devices, traversal, threads } = Arguments::parse();
     let setup = open_devices(&devices, traversal, threads)?;
     let companies = load_companies(&equities, &stocks)?;
     let calendar_text = map_file(&stocks.join(CALENDAR_TICKER).with_added_extension("csv"))?;
+    // Enough for the returns of two windows, and for the longest delay before them
+    let days = 2 * WINDOW_DAYS + max_delay_days + 1;
     // One day more than needed, as the oldest may be the header
-    let calendar: Vec<&[u8]> =
-        read_dates_and_closes(&calendar_text).map(|(date, _)| date).take(PRICES_PER_COMPANY + 1).collect();
-    if calendar.len() <= PRICES_PER_COMPANY {
-        return Err("The calendar is too short".into());
+    let mut calendar: Vec<&[u8]> = read_dates_and_closes(&calendar_text).map(|(date, _)| date).take(days + 1).collect();
+    if calendar.len() <= days {
+        return Err(format!("{CALENDAR_TICKER} has fewer than {days} days of prices, so lower --max-delay-days").into());
     }
+    calendar.truncate(days);
     let threads = if threads == 0 { std::thread::available_parallelism()?.get() } else { threads };
     let mut pool = fu::ThreadPool::spawn(&fu::Topology::new()?, threads)?;
     let history = load_price_history(&stocks, &calendar, companies, &mut pool)?;
@@ -733,7 +745,7 @@ fn main() -> AnyResult<()> {
 
     let mut ranks = nk::Matrix::<i8>::zeros(&[count, WINDOW_DAYS])?;
     let index = compare_price_views(&history, &mut ranks, &setup)?;
-    compare_trading_delays(&history.prices, &ranks)?;
+    compare_trading_delays(&history.prices, &ranks, max_delay_days)?;
 
     // Filters run on the CPU, so copy the index from wherever it was built
     let mut arena = us::Arena::new_in(&setup.executor)?;

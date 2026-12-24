@@ -84,25 +84,25 @@ With NumPy, ranking those products is the slow part.
 The gap grows with more history.
 I took many overlapping windows per company, and tuned every search to find nearly all of the exact matches:
 
-| Library    | Hardware      |  Build | Search |
-| :--------- | :------------ | -----: | -----: |
-| USearch v2 | 6 CPU threads | 13.9 s | 309 ms |
-| USearch v3 | 6 CPU threads | 13.8 s | 311 ms |
-| USearch v3 | Apple GPU     |  1.4 s |  92 ms |
+| Library    | Hardware      | Build | Search |
+| :--------- | :------------ | ----: | -----: |
+| USearch v2 | 6 CPU threads |  14 s | 310 ms |
+| USearch v3 | 6 CPU threads |  14 s | 310 ms |
+| USearch v3 | Apple GPU     | 1.4 s |  92 ms |
 
-> 100,425 vectors, 4,017 queries and at least 99.3% recall, on a busy Apple M5 Pro.
+> 100,425 vectors, 4,017 queries and at least 99.3% recall, on an Apple M5 Pro.
 
 [Parsing text with Pandas](https://www.unum.cloud/blog/pandas) used to take longer than all of the scoring.
 Only the last days of each company matter, so [StringZilla](https://github.com/ashvardanian/StringZilla) maps every CSV into memory, and splits its last fields from the end:
 
 | Loading prices             | CPU time |
 | :------------------------- | -------: |
-| Pandas, whole files        |   4.32 s |
-| Pandas, last lines         |   1.57 s |
-| Python `bytes`, last lines |   1.09 s |
+| Pandas, whole files        |    4.3 s |
+| Pandas, last lines         |    1.6 s |
+| Python `bytes`, last lines |    1.1 s |
 | StringZilla v6, last lines |   0.83 s |
 
-> 4,699 CSV files on one thread of a busy Apple M5 Pro, giving the same prices bit for bit.
+> 4,699 CSV files on one thread of an Apple M5 Pro, giving the same prices bit for bit.
 
 ## Running It
 
@@ -130,6 +130,7 @@ uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all sto
 
 Both versions take the same options.
 Pass `--traversal scan` to compare every company with all others in USearch, instead of walking the graph, and `--threads` to leave some cores free.
+To look for followers that react even later, raise `--max-delay-days`.
 
 The Rust version prints the same tables, needs Rust 1.100, and builds in a few minutes:
 
@@ -139,11 +140,11 @@ cargo run --release
 
 It uses the same three libraries, and reads the same files:
 
-| Whole program |   Time | CPU time | Peak memory |
-| :------------ | -----: | -------: | ----------: |
-| Python        |  4.6 s |   13.2 s |      237 MB |
-| Rust          |  1.5 s |   11.0 s |      118 MB |
+| Whole program |  Time | CPU time | Peak memory |
+| :------------ | ----: | -------: | ----------: |
+| Python        | 4.6 s |     13 s |      237 MB |
+| Rust          | 1.5 s |     11 s |      118 MB |
 
-> Medians of three alternating runs on a busy Apple M5 Pro.
+> On an Apple M5 Pro.
 
 Read more in the [article](https://ashvardanian.com/posts/abusing-vector-search/) and about [USearch](https://www.unum.cloud/engines/usearch).

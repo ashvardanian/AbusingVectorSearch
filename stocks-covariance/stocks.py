@@ -34,7 +34,7 @@ Author: Ash Vardanian
 Date: May 8, 2023
 """
 
-from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, ArgumentTypeError
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
@@ -61,12 +61,6 @@ GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal
 
 WINDOW_DAYS = 256
 """About a year of trading."""
-
-MAX_DELAY_DAYS = 5
-"""Longest delay, in trading days, between a leader and its follower."""
-
-PRICES_PER_COMPANY = 2 * WINDOW_DAYS + MAX_DELAY_DAYS + 1
-"""Trading days a company must be listed for, enough for the returns of two delayed windows."""
 
 CSV_FIELDS_PER_LINE = 7
 """The date, 4 prices with the closing one last, the adjusted one and the volume."""
@@ -127,28 +121,32 @@ def load_companies(equities: Path, stocks: Path) -> pd.Series:
     return pd.Series(pd.factorize(table["industry"])[0], index=table.index)
 
 
-def read_dates_and_closes(path: Path) -> tuple[sz.Strings, sz.Strings]:
+def read_dates_and_closes(path: Path, days: int) -> tuple[sz.Strings, sz.Strings]:
     """Map a CSV into memory, and split its last dates and closing prices from the end."""
     text = sz.String(sz.File(str(path))).rstrip("\n")
-    count = CSV_FIELDS_PER_LINE * PRICES_PER_COMPANY
+    count = CSV_FIELDS_PER_LINE * days
     fields = text.rsplit_byteset(",\n", maxsplit=count)[-count:]
     return fields[::CSV_FIELDS_PER_LINE], fields[CSV_CLOSE_FIELD::CSV_FIELDS_PER_LINE]
 
 
-def load_price_history(stocks: Path, companies: pd.Series) -> PriceHistory:
-    """Fill one matrix with the prices of all companies that traded on every listed day."""
-    calendar, _ = read_dates_and_closes(stocks / f"{CALENDAR_TICKER}.csv")
-    prices = np.empty((len(companies), PRICES_PER_COMPANY), dtype=np.float32)
+def load_price_history(stocks: Path, companies: pd.Series, days: int) -> PriceHistory:
+    """Fill one matrix with the prices of all companies that traded on every one of the last days."""
+    # One day more than needed, as the oldest may be the header
+    calendar, _ = read_dates_and_closes(stocks / f"{CALENDAR_TICKER}.csv", days + 1)
+    if len(calendar) <= days:
+        raise SystemExit(f"{CALENDAR_TICKER} has fewer than {days} days of prices, so lower --max-delay-days")
+    calendar = calendar[1:]
+    prices = np.empty((len(companies), days), dtype=np.float32)
     is_listed = np.zeros(len(companies), dtype=np.bool_)
     count = 0
     for company, ticker in enumerate(companies.index):
-        dates, closes = read_dates_and_closes(stocks / f"{ticker}.csv")
+        dates, closes = read_dates_and_closes(stocks / f"{ticker}.csv", days)
         if not dates == calendar:  # noqa: SIM201
             continue
         row = prices[count]
-        row[:] = np.fromiter(closes, dtype=np.float32, count=PRICES_PER_COMPANY)
+        row[:] = np.fromiter(closes, dtype=np.float32, count=days)
         # A constant price has no correlation, and USearch can't rank the NaN it leads to
-        is_listed[company] = (row > 0).all() and np.count_nonzero(row[1:] != row[:-1]) > PRICES_PER_COMPANY // 2
+        is_listed[company] = (row > 0).all() and np.count_nonzero(row[1:] != row[:-1]) > days // 2
         count += is_listed[company]
     return PriceHistory(companies.loc[is_listed], calendar, prices[:count])
 
@@ -299,7 +297,7 @@ def compare_price_views(history: PriceHistory, setup: DeviceSetup) -> tuple[nk.T
     arena = Arena(setup.executor)
     stored, index = nk.empty((0, WINDOW_DAYS), dtype="int8"), setup.make_index(Scalar.I8)
     for name, (fill, store, scalar) in PRICE_VIEWS.items():
-        fill(history.prices, PRICES_PER_COMPANY, rows)
+        fill(history.prices, history.prices.shape[1], rows)
         stored = store(rows)
         index = index_stocks(stored, scalar, setup)
         approximate = find_neighbors_with_usearch(index, setup, arena, stored)
@@ -313,16 +311,18 @@ def compare_price_views(history: PriceHistory, setup: DeviceSetup) -> tuple[nk.T
     return stored, index
 
 
-def compare_trading_delays(prices: NDArray[np.float32], next_followers: nk.Tensor, threads: int) -> None:
+def compare_trading_delays(
+    prices: NDArray[np.float32], next_followers: nk.Tensor, max_delay_days: int, threads: int
+) -> None:
     """Print how correlated the best leaders and followers of one year remain in the next one."""
-    next_end, end = PRICES_PER_COMPANY, PRICES_PER_COMPANY - WINDOW_DAYS
+    next_end, end = prices.shape[1], prices.shape[1] - WINDOW_DAYS
     rows = np.empty((len(prices), WINDOW_DAYS), dtype=np.float32)
     fill_returns_without_market(prices, end, rows)
     followers = rank_days_by_return(rows)
     # Without a delay, both years are already ranked
     leaders, next_leaders = followers, next_followers
     print(f"\n{'Rank correlation of 10 best matches':<36}{'That year':>10}{'Next year':>10}")
-    for delay in range(MAX_DELAY_DAYS + 1):
+    for delay in range(max_delay_days + 1):
         if delay:
             fill_returns_without_market(prices, end - delay, rows)
             leaders = rank_days_by_return(rows)
@@ -352,7 +352,7 @@ def print_portfolio_diversity(
 ) -> None:
     """Print how many unrelated stocks would swing as much as the average of all holdings."""
     returns = np.empty((len(held), WINDOW_DAYS), dtype=np.float32)
-    fill_normalized_returns(prices[held], PRICES_PER_COMPANY, returns)
+    fill_normalized_returns(prices[held], prices.shape[1], returns)
     # Averaging N unrelated rows of unit length leaves a vector with a squared length of 1 / N
     unrelated = 1 / np.square(returns.mean(axis=0)).sum()
     print(f"{len(held)} holdings in {len(np.unique(industries[held]))} industries", end=" ")
@@ -378,15 +378,18 @@ def print_closest_stocks(
         print(f"{tickers[row]:<10}{twin_text:<18}{', '.join(other_texts)}")
 
 
-def main(stocks: Path, equities: Path, devices: str, traversal: TraversalName, threads: int) -> None:
+def main(
+    stocks: Path, equities: Path, max_delay_days: int, devices: str, traversal: TraversalName, threads: int
+) -> None:
     """Score the price views and the delays, then compare the holdings of a portfolio with each other and the rest."""
     setup = open_devices(devices, traversal, threads)
-    history = load_price_history(stocks, load_companies(equities, stocks))
+    # Enough for the returns of two windows, and for the longest delay before them
+    history = load_price_history(stocks, load_companies(equities, stocks), 2 * WINDOW_DAYS + max_delay_days + 1)
     print(f"Comparing {len(history.companies)} companies", end=" ")
     print(f"from {history.dates[-WINDOW_DAYS]} to {history.dates[-1]}\n")
 
     ranks, index = compare_price_views(history, setup)
-    compare_trading_delays(history.prices, ranks, setup.threads)
+    compare_trading_delays(history.prices, ranks, max_delay_days, setup.threads)
     # Filters run on the CPU, so copy the index from wherever it was built
     index = DenseIndex.load_ram_buffer(index.on(setup.executor).save_buffer())
     while True:
@@ -395,10 +398,20 @@ def main(stocks: Path, equities: Path, devices: str, traversal: TraversalName, t
         print_closest_stocks(held, ranks, history.companies.index, index, setup.traversal)
 
 
+def parse_delay_days(text: str) -> int:
+    """Read a delay from the command line, no longer than the window it shifts."""
+    if not text.isdecimal() or not 0 < int(text) <= WINDOW_DAYS:
+        raise ArgumentTypeError(f"needs a whole number of days from 1 to {WINDOW_DAYS}, not {text}")
+    return int(text)
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description="Expose twin holdings", formatter_class=ArgumentDefaultsHelpFormatter)
     parser.add_argument("--stocks", type=Path, default=Path("stocks"), help="directory with a CSV of prices per ticker")
     parser.add_argument("--equities", type=Path, default=Path("equities.csv"), help="table with industries of tickers")
+    parser.add_argument(
+        "--max-delay-days", type=parse_delay_days, default=5, help="longest delay between a leader and its follower"
+    )
     parser.add_argument("--devices", default="cpu", help="where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1")
     parser.add_argument("--traversal", choices=TRAVERSALS_BY_NAME, default="walk", help="how USearch finds neighbors")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")

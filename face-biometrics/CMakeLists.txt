@@ -39,7 +39,6 @@ find_path(ONNXRUNTIME_INCLUDE onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime RE
 find_library(ONNXRUNTIME_LIBRARY onnxruntime REQUIRED)
 
 # Only our own programs, as the libraries above keep their own flags
-add_compile_definitions(NOMINMAX) # or <windows.h> replaces `std::min` and `std::max`
 if (NOT MSVC)
     set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
     add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wold-style-cast)

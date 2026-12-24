@@ -423,7 +423,7 @@ void normalize_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector)
         float const* box = describer.faces.ptr<float>(face); // left, top, width, height
         return std::hypot(box[0] + box[2] / 2 - middle.x, box[1] + box[3] / 2 - middle.y);
     };
-    int const central = std::ranges::min(std::views::iota(0, describer.faces.rows), {}, offset_from_center);
+    int const central = (std::ranges::min)(std::views::iota(0, describer.faces.rows), {}, offset_from_center);
     cv::Mat const face = describer.faces.row(central);
     if (features == face_features_t::embedding_k) write_upright_face(describer, face, place);
     else normalize_landmarks(face, vector);
@@ -444,7 +444,7 @@ void describe_photos(photo_album_t& album, face_features_t features, device_setu
                      std::span<face_describer_t> describers, fu::pool_t& pool) noexcept(false) {
     auto const describe_batch = [&](std::size_t batch, fu::thread_in_domain_t at) noexcept {
         std::size_t const first = batch * setup.batch_size;
-        std::size_t const last = std::min(first + setup.batch_size, album.photos.size());
+        std::size_t const last = (std::min)(first + setup.batch_size, album.photos.size());
         face_describer_t& describer = describers[at.thread];
         try {
             for (std::size_t const photo : std::views::iota(first, last))
@@ -480,7 +480,7 @@ void describe_photos(photo_album_t& album, face_features_t features, device_setu
     auto [vectors, status] = nk::matrix<nk::f32_t>::zeros({album.photos.size(), album.vectors.extent(1)});
     require(status, "Out of memory");
     for (auto const [number, person] : nk::enumerate(album.people)) {
-        std::size_t const count = std::min(photos_per_person, person.photos_count - 1);
+        std::size_t const count = (std::min)(photos_per_person, person.photos_count - 1);
         for (std::size_t const photo : std::views::iota(person.first_photo, person.first_photo + count)) {
             if (album.outcomes[photo] != photo_outcome_t::described_k) continue;
             require(vectors.row(keys.size()).copy_from(album.vectors.row(photo)), "Can't copy a vector");
@@ -608,7 +608,7 @@ void score_verification(std::span<photo_pair_t const> pairs) noexcept(false) {
             return count_pairs_told_apart(pairs, threshold) - count_pairs_told_apart(held_out, threshold);
         };
         auto thresholds = std::views::iota(0, 1000) | std::views::transform([](int step) { return 1 - step / 1000.0; });
-        told_apart += count_pairs_told_apart(held_out, std::ranges::max(thresholds, {}, told_apart_elsewhere));
+        told_apart += count_pairs_told_apart(held_out, (std::ranges::max)(thresholds, {}, told_apart_elsewhere));
     }
     print_share("Official pairs told apart", told_apart, pairs.size());
 }

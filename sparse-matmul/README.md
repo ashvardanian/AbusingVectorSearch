@@ -6,6 +6,7 @@ Every row of the result averages the rows of `B`, and the few most similar to a 
 
 The largest matrix is the one in the middle, `C = A @ B.T`.
 For 10,000 texts and 10 million images, `B` takes 4 GB in `f16`, but `C` would take 400 GB in `f32`.
+[Attention over 8-bit floats](https://www.unum.cloud/blog/float8) would halve `B` again, but never shrinks `C`.
 So nobody holds it whole: an exact product computes `C` tile by tile, and a graph computes a few entries of every row.
 
 The short answer is that a graph can be 13x faster than NumPy, if you accept an error of a few percent, and much larger ones for some rows.
@@ -63,15 +64,15 @@ These are 10,000 texts by 10 million images from Yandex Text-to-Image, with 200 
 
 | Way to multiply        | Entries per row | Memory for `C` | Median error | Worst 10% | Rows/s |
 | :--------------------- | --------------: | -------------: | -----------: | --------: | -----: |
-| NumPy, every row       |      10,000,000 |         7.2 GB |       1.3e-6 |    2.9e-6 |    274 |
-| NumKong, every row     |      10,000,000 |         7.2 GB |       1.0e-6 |    2.3e-6 |    272 |
-| NumKong, GPU attention |      10,000,000 |     not stored |       8.6e-6 |    2.3e-5 |    711 |
-| USearch, walk of 256   |     about 3,700 |         0.9 GB |       2.9e-2 |    2.8e-1 |  3,582 |
-| USearch, walk of 1024  |    about 11,000 |         2.7 GB |       7.9e-3 |    1.1e-1 |  1,134 |
-| USearch, walk of 4096  |    about 36,000 |         8.6 GB |       2.1e-3 |    3.8e-2 |    268 |
+| NumPy, every row       |      10,000,000 |         7.2 GB |       1.3e-6 |    2.9e-6 |    270 |
+| NumKong, every row     |      10,000,000 |         7.2 GB |       1.0e-6 |    2.3e-6 |    270 |
+| NumKong, GPU attention |      10,000,000 |     not stored |       8.6e-6 |    2.3e-5 |    710 |
+| USearch, walk of 256   |     about 3,700 |         0.9 GB |       2.9e-2 |    2.8e-1 |  3,600 |
+| USearch, walk of 1024  |    about 11,000 |         2.7 GB |       7.9e-3 |    1.1e-1 |  1,100 |
+| USearch, walk of 4096  |    about 36,000 |         8.6 GB |       2.1e-3 |    3.8e-2 |    270 |
 
 > Errors are relative to NumPy in `f64`, and one row in ten exceeds the "worst 10%".
-> Medians of three rounds with 18 threads of an Apple M5 Pro, timed while the Mac was busy with other work, so small differences in speed mean little.
+> On 18 threads of an Apple M5 Pro.
 
 Short walks are much faster, but typical rows are off by a few percent, and for one row in a hundred the walk of 256 misses by about as much as the answer itself.
 Longer walks help slowly, and with 4,096 candidates they are no faster than NumPy.
@@ -80,10 +81,10 @@ More rows make the exact ways slower and the walks less accurate:
 
 | Way to multiply        | Rows/s, 1M | Rows/s, 10M | Median error, 1M | Median error, 10M |
 | :--------------------- | ---------: | ----------: | ---------------: | ----------------: |
-| NumPy, every row       |      2,643 |         274 |           1.6e-6 |            1.3e-6 |
-| NumKong, GPU attention |      6,949 |         711 |           1.7e-5 |            8.6e-6 |
-| USearch, walk of 256   |      4,214 |       3,582 |           5.6e-3 |            2.9e-2 |
-| USearch, walk of 1024  |      1,318 |       1,134 |           8.7e-4 |            7.9e-3 |
+| NumPy, every row       |      2,600 |         270 |           1.6e-6 |            1.3e-6 |
+| NumKong, GPU attention |      6,900 |         710 |           1.7e-5 |            8.6e-6 |
+| USearch, walk of 256   |      4,200 |       3,600 |           5.6e-3 |            2.9e-2 |
+| USearch, walk of 1024  |      1,300 |       1,100 |           8.7e-4 |            7.9e-3 |
 
 With a million rows, visiting all of them on the GPU beats even the shortest walk.
 
@@ -97,19 +98,19 @@ Give the GPU many rows of `A` at once, as a call for 100 of them takes almost as
 
 | Rows of `A` in a call | Rows/s, 1M |
 | --------------------: | ---------: |
-|                   100 |        394 |
-|                 1,000 |      3,651 |
-|                10,000 |      6,961 |
+|                   100 |        390 |
+|                 1,000 |      3,700 |
+|                10,000 |      7,000 |
 
-> Medians of five rounds on the same Mac, whose CPU has matrix units of its own, so NumPy is a strong opponent.
+> On the same Mac, whose CPU has matrix units of its own, so NumPy is a strong opponent.
 
 The GPU can walk too, with a graph that takes about half the memory:
 
 | Way to walk           | Median error | Rows/s on the CPU | Rows/s on the GPU |
 | :-------------------- | -----------: | ----------------: | ----------------: |
-| USearch, walk of 256  |       2.5e-2 |             3,582 |             2,517 |
-| USearch, walk of 1024 |       5.5e-3 |             1,134 |             1,088 |
-| USearch, walk of 4096 |       1.1e-3 |               268 |               304 |
+| USearch, walk of 256  |       2.5e-2 |             3,600 |             2,500 |
+| USearch, walk of 1024 |       5.5e-3 |             1,100 |             1,100 |
+| USearch, walk of 4096 |       1.1e-3 |               270 |               300 |
 
 > The same 10,000 by 10 million rows, with the errors of the GPU.
 
@@ -152,13 +153,13 @@ These are the same 10 million images, for different numbers of texts:
 | Rows of `A` | MKL, time | Graph, time | MKL, read | Graph, read | Graph, median error | Graph, worst 10% |
 | ----------: | --------: | ----------: | --------: | ----------: | ------------------: | ---------------: |
 |           1 |    0.59 s |      0.32 s |    4.0 GB |      0.2 GB |              3.0e-3 |                … |
-|          10 |    0.60 s |      1.29 s |    4.0 GB |      0.4 GB |              5.4e-2 |           2.8e-1 |
-|          30 |    0.60 s |      1.70 s |    4.0 GB |      0.6 GB |              1.1e-2 |           1.8e-1 |
-|         100 |    0.84 s |      4.23 s |    4.0 GB |      1.5 GB |              2.1e-2 |           2.1e-1 |
-|       1,000 |    6.65 s |     39.00 s |    4.0 GB |     13.0 GB |              2.7e-2 |           2.6e-1 |
+|          10 |    0.60 s |       1.3 s |    4.0 GB |      0.4 GB |              5.4e-2 |           2.8e-1 |
+|          30 |    0.60 s |       1.7 s |    4.0 GB |      0.6 GB |              1.1e-2 |           1.8e-1 |
+|         100 |    0.84 s |       4.2 s |    4.0 GB |      1.5 GB |              2.1e-2 |           2.1e-1 |
+|       1,000 |     6.7 s |        39 s |    4.0 GB |       13 GB |              2.7e-2 |           2.6e-1 |
 
 > Intel Core i9-13950HX with a Crucial T710, 20 threads, `f16` inputs, walks of 256, and a sharpness of 100.
-> Medians of three rounds, starting with nothing cached, and errors relative to MKL.
+> Every run starts with nothing cached, and errors are relative to MKL.
 
 The dense way is oneMKL 2026.3, whose `cblas_gemm_f16f16f32` takes `f16` rows as they are.
 Each thread reads its own tiles of 2,560 rows of `B` with `O_DIRECT`, multiplies them, and adds up the softmax.
@@ -203,17 +204,16 @@ There is no softmax here, so the table shows how many of the ten largest entries
 
 | Way to multiply       | Entries computed | Ten largest found | Squared norm | Rows/s |
 | :-------------------- | ---------------: | ----------------: | -----------: | -----: |
-| Gustavson's algorithm |             100% |              100% |         100% | 33,766 |
-| USearch, walk of 16   |            0.49% |             73.4% |        11.9% | 47,699 |
-| USearch, walk of 32   |            0.75% |             81.2% |        16.6% | 34,987 |
-| USearch, walk of 64   |            1.26% |             87.3% |        23.6% | 20,926 |
-| USearch, walk of 512  |            7.12% |             96.3% |        56.9% |  3,284 |
+| Gustavson's algorithm |             100% |              100% |         100% | 34,000 |
+| USearch, walk of 16   |            0.49% |             73.4% |        11.9% | 48,000 |
+| USearch, walk of 32   |            0.75% |             81.2% |        16.6% | 35,000 |
+| USearch, walk of 64   |            1.26% |             87.3% |        23.6% | 21,000 |
+| USearch, walk of 512  |            7.12% |             96.3% |        56.9% |  3,300 |
 
 > 6,980 queries by 100,000 passages of MS MARCO, with 30,109 columns, on 18 threads of an Apple M5 Pro.
-> Medians of eight runs on a busy Mac, where the fastest ran two to three times faster than the slowest.
 
 The entries a walk computes hold far more of the norm than a random sample of the same size would.
-Still, only the shortest walk is clearly faster, by about 1.4x, and it misses a quarter of the largest entries.
+Only the shortest walk is faster, and it misses a quarter of the largest entries.
 Over 80% of the time goes into intersecting rows, and for one row of `A` that walk reads about 86,000 stored entries, only 3x fewer than the 256,000 matches the exact way adds up.
 Its graph takes 18 seconds to build, against 0.06 to transpose `B` for the exact way, so on a `B` this small and sparse, use the exact one.
 
@@ -239,7 +239,7 @@ uv run matmul.py --right base.10M.fbin --right-rows 10000000
 
 The tables use `--left-rows 10000`, which takes about 13 GB more.
 
-Add `--dtype bfloat16` for the other type of inputs, or `--sharpness 30` for a softer softmax.
+Add `--dtype bf16` for the other type of inputs, `--sharpness 30` for a softer softmax, or `--expansion 128,512` for walks of other lengths.
 To use a GPU, build both libraries with its kernels, like these for Apple:
 
 ```sh
@@ -262,7 +262,7 @@ cmake -B build_release && cmake --build build_release --target matmul
 build_release/matmul
 ```
 
-Use `--left` and `--right` to multiply your own files in the same format, and `--threads` to leave some cores free.
+Use `--left` and `--right` to multiply your own files in the same format, `--expansion 16,64` to choose the walks, and `--threads` to leave some cores free.
 
 ## Threads for Averages
 

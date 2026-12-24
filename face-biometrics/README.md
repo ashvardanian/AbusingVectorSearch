@@ -46,12 +46,12 @@ threshold = np.sort(distances)[int(len(distances) * 0.01)]
 All photos of Labeled Faces in the Wild were used.
 People with one photo play the strangers, and everyone else is looked up by their last photo.
 
-| Share of lookups                  | Embedding | 2 photos each | Landmarks |
-| :-------------------------------- | --------: | ------------: | --------: |
-| Known people ranked first         |    97.74% |        98.75% |     0.30% |
-| Known people ranked and accepted  |    94.35% |        96.37% |     0.00% |
-| Known people given a wrong name   |     0.54% |         0.30% |     1.07% |
-| Strangers accepted as somebody    |     1.92% |         2.21% |     1.23% |
+| Share of lookups                 | Embedding | 2 photos each | Landmarks |
+| :------------------------------- | --------: | ------------: | --------: |
+| Known people ranked first        |    97.74% |        98.75% |     0.30% |
+| Known people ranked and accepted |    94.35% |        96.37% |     0.00% |
+| Known people given a wrong name  |     0.54% |         0.30% |     1.07% |
+| Strangers accepted as somebody   |     1.92% |         2.21% |     1.23% |
 
 - __Wrong names__ are rare, as most people it isn't sure about are turned away as strangers.
 - __Strangers__ still slip through more often than the threshold aims for.
@@ -63,12 +63,12 @@ People with one photo play the strangers, and everyone else is looked up by thei
 
 Finding and embedding the faces takes nearly all of the time, and all the searches together a fraction of a second.
 With so few people, comparing a face to every enrolled one is even faster than walking the graph, and never misses the nearest one.
-That stayed true with all 13,233 photos enrolled, on 4 threads or the GPU of a busy Apple M5 Pro:
+That stayed true with all 13,233 photos enrolled, on 4 threads or the GPU of an Apple M5 Pro:
 
 | 10 closest faces      |   Time | Recall |
 | :-------------------- | -----: | -----: |
-| USearch v2 graph walk | 202 ms |  97.3% |
-| USearch v3 graph walk | 253 ms |  96.0% |
+| USearch v2 graph walk | 200 ms |  97.3% |
+| USearch v3 graph walk | 250 ms |  96.0% |
 | USearch v2 exact scan | 950 ms |  99.7% |
 | USearch v3 exact scan |  72 ms |  99.7% |
 | USearch v3 on Metal   |  21 ms |  94.1% |
@@ -134,11 +134,11 @@ NumKong leaves them as they are, and compared all 6,000 official pairs faster:
 
 | Comparing 6,000 pairs    |    Time | Largest error |
 | :----------------------- | ------: | ------------: |
-| OpenCV, one by one       | 3.88 ms |         9e-08 |
+| OpenCV, one by one       |  3.9 ms |         9e-08 |
 | NumKong, one by one      | 0.99 ms |         6e-16 |
 | NumKong, all in one call | 0.17 ms |         6e-16 |
 
-> Both were measured from Python outside the demo, on one thread of a busy Apple M5 Pro, with errors against `f64`.
+> Both were measured from Python outside the demo, on one thread of an Apple M5 Pro, with errors against `f64`.
 
 It compiles with GCC 15, Clang 22 and Apple Clang, while Windows is untested.
 It needs OpenCV v5, ONNX and ONNX Runtime.

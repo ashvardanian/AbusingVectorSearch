@@ -3,7 +3,7 @@
 The product is `softmax(sharpness * A @ B.T) @ B`, the attention inside of every language model.
 It averages the rows of `B` closest to every row of `A`, with M rows in `A`, N in `B`, and K columns in both.
 The largest matrix is the one in the middle, `C = A @ B.T`, as M x N entries soon outgrow both inputs.
-Both inputs are `float16` or `bfloat16`, `C` is never narrower than `float32`, and no way to multiply keeps all of it:
+Both inputs are `f16` or `bf16`, `C` is never narrower than `f32`, and no way to multiply keeps all of it:
 
 - Visiting every row takes `B` in tiles, averages each one, and merges the averages by the sums of their weights.
 - Walking a graph in USearch computes few entries of `C`, and `multiply` returns them as a sparse matrix.
@@ -22,7 +22,7 @@ Author: Ash Vardanian
 Date: December 23, 2026
 """
 
-from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, ArgumentTypeError
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -38,13 +38,13 @@ from usearch import Arena, DenseIndex, DenseMetric, Error, Executor, GPUVendor, 
 from usearch.keys import keys_to_integers
 
 
-InputType = Literal["float16", "bfloat16"]
+InputType = Literal["f16", "bf16"]
 """Types that both inputs can have."""
 
-NUMKONG_INPUT_TYPES: dict[InputType, type[nk.float16 | nk.bfloat16]] = {"float16": nk.float16, "bfloat16": nk.bfloat16}
+NUMKONG_INPUT_TYPES: dict[InputType, type[nk.float16 | nk.bfloat16]] = {"f16": nk.float16, "bf16": nk.bfloat16}
 """Input types, as NumKong calls them."""
 
-USEARCH_INPUT_TYPES: dict[InputType, Scalar] = {"float16": Scalar.F16, "bfloat16": Scalar.BF16}
+USEARCH_INPUT_TYPES: dict[InputType, Scalar] = {"f16": Scalar.F16, "bf16": Scalar.BF16}
 """Input types, as USearch calls them."""
 
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
@@ -62,9 +62,6 @@ ROWS_PER_TILE = 10_000
 
 ROWS_PER_GPU_TILE = 500_000
 """Rows of `B` that one attention call averages on a GPU."""
-
-GRAPH_EXPANSIONS = (256, 1024, 4096)
-"""Candidates a walk keeps in sight, from the fastest product to the most accurate one."""
 
 TIMING_ROUNDS = 3
 """Times to repeat the ways to multiply in turns, keeping the fastest of each."""
@@ -94,6 +91,14 @@ class DeviceSetup(NamedTuple):
     executor: Executor
     make_index: Callable[..., DenseIndex]
     numkong_gpu: nk.Capability | None = None
+
+
+def parse_expansions(text: str) -> list[int]:
+    """Read whole numbers above zero, separated by commas."""
+    numbers = text.split(",")
+    if not all(number.isdecimal() and int(number) for number in numbers):
+        raise ArgumentTypeError(f"expected whole numbers above zero, separated by commas, not {text!r}")
+    return [int(number) for number in numbers]
 
 
 def open_devices(devices: str, threads: int) -> DeviceSetup:
@@ -268,6 +273,7 @@ def main(
     right_rows: int,
     sharpness: float,
     dtype: InputType,
+    expansion: list[int],
     devices: str,
     threads: int,
 ) -> None:
@@ -278,7 +284,9 @@ def main(
     a, b = (nk.astype(map_fbin_rows(path, rows), NUMKONG_INPUT_TYPES[dtype]) for path, rows in files)
     if a.shape[1] != b.shape[1]:
         raise SystemExit("Matrices must have equally many columns")
-    print(f"B takes {b.nbytes / 1e9:.1f} GB in {dtype}, and C would take {len(a) * len(b) * 4 / 1e9:.1f} GB in float32")
+    print(
+        f"B takes {b.nbytes / 1e9:.1f} GB in {b.dtype}, and C would take {len(a) * len(b) * 4 / 1e9:.1f} GB in float32"
+    )
 
     index = build_graph(b, USEARCH_INPUT_TYPES[dtype], setup)
     sum_tile_exactly = partial(sum_tile_with_numpy, sharpness=sharpness, dtype=np.float64)
@@ -293,9 +301,9 @@ def main(
         ways["NumKong, attention"] = prepare_gpu_attention(
             a, b, NUMKONG_INPUT_TYPES[dtype], sharpness, setup.numkong_gpu
         )
-    for expansion in GRAPH_EXPANSIONS:
-        ways[f"USearch, walk {expansion}"] = partial(
-            walk_graph, a, b, index, setup.executor, expansion, sharpness, threads
+    for candidates in expansion:
+        ways[f"USearch, walk {candidates}"] = partial(
+            walk_graph, a, b, index, setup.executor, candidates, sharpness, threads
         )
     compare_ways_to_multiply(ways, reference)
 
@@ -307,7 +315,10 @@ if __name__ == "__main__":
     parser.add_argument("--left-rows", type=int, default=1_000, help="rows of A to use")
     parser.add_argument("--right-rows", type=int, default=1_000_000, help="rows of B to use")
     parser.add_argument("--sharpness", type=float, default=100, help="factor inside the softmax, like in CLIP")
-    parser.add_argument("--dtype", choices=get_args(InputType), default="float16", help="type of both inputs")
+    parser.add_argument("--dtype", choices=get_args(InputType), default="f16", help="type of both inputs")
+    parser.add_argument(
+        "--expansion", type=parse_expansions, default="256,1024,4096", help="candidates that walks keep in sight"
+    )
     parser.add_argument("--devices", default="cpu", help="where to multiply: cpu, or GPUs like metal:0 or cuda:0")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     main(**vars(parser.parse_args()))

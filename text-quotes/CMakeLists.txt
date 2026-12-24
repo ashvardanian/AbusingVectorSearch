@@ -47,6 +47,6 @@ target_link_options(quotes PRIVATE -lembind -sALLOW_MEMORY_GROWTH)
 set_target_properties(quotes PROPERTIES SUFFIX .mjs) # makes Emscripten write a module to import
 
 # The build folder is the whole page, and links show edits and later downloads without a rebuild
-foreach (file IN ITEMS index.html quotes.js posts.csv)
-    file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/${file} ${CMAKE_CURRENT_BINARY_DIR}/${file} SYMBOLIC)
+foreach (file_ IN ITEMS index.html quotes.js posts.csv)
+    file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/${file_} ${CMAKE_CURRENT_BINARY_DIR}/${file_} SYMBOLIC)
 endforeach ()

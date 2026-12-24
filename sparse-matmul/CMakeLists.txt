@@ -31,7 +31,6 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(usearch cxxopts)
 
 # Only our own programs, as the libraries above keep their own flags
-add_compile_definitions(NOMINMAX) # or <windows.h> replaces `std::min` and `std::max`
 if (NOT MSVC)
     set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
     add_compile_options(

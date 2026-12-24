@@ -98,7 +98,7 @@ Comparing text costs more than comparing bits, and a graph doesn't always pay of
 | Tokens, scan  | 4 CPU threads |         0.2 ms |
 | Words, scan   | 4 CPU threads |          17 ms |
 
-> Rough timings from batches of queries on a busy Apple M5 Pro.
+> Batches of queries on an Apple M5 Pro.
 
 Words need no graph, only a count of their uses, which takes about a second.
 On one thread, StringZilla ranks the same comments about 5 times faster than `rank_bm25`, and more threads rank more quotes at once.

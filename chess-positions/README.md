@@ -41,7 +41,7 @@ The same index can also scan every board, which gives the exact answer to compar
 ```python
 index = DenseIndex.init_ram(dimensions=768, metric=DenseMetric.JACCARD, quantization=Scalar.U1X8, connectivity=32)
 index.on(executor).insert(keys, boards, dtype=Scalar.U1X8)  # A NumKong tensor of `uint1`
-index.on(executor).search(queries, 128, dtype=Scalar.U1X8, traversal=Traversal.SCAN)
+index.on(executor).search(queries, 512, dtype=Scalar.U1X8, traversal=Traversal.SCAN)
 ```
 
 The bits live in two [NumKong](https://github.com/ashvardanian/NumKong) tensors, one for the pieces and one for the attacks.
@@ -66,14 +66,14 @@ These are the 10 nearest of 1,000,000 puzzles for 2,000 others, leaving out puzz
 
 | Neighbors picked by        | Shared tactic | Error | Recall@10 | Search time |
 | :------------------------- | ------------: | ----: | --------: | ----------: |
-| Random pairs               |          8.0% |  0.2% |         … |           … |
-| Piece overlap, exact scan  |         26.1% |  0.6% |    100.0% |      1.02 s |
-| Piece overlap, graph walk  |         25.9% |  0.6% |     95.9% |      0.29 s |
-| Attack overlap, exact scan |         30.4% |  0.6% |    100.0% |      0.97 s |
-| Attack overlap, graph walk |         30.4% |  0.6% |     96.4% |      0.31 s |
+| Random pairs               |          8.1% |  0.2% |         … |           … |
+| Piece overlap, exact scan  |         26.1% |  0.6% |    100.0% |      0.95 s |
+| Piece overlap, graph walk  |         26.0% |  0.6% |     99.3% |      0.55 s |
+| Attack overlap, exact scan |         30.4% |  0.6% |    100.0% |      0.93 s |
+| Attack overlap, graph walk |         30.4% |  0.6% |     99.5% |      0.48 s |
 
 > The error is one standard error over the queries, and recall is the share of neighbors as close as the exact ones.
-> Search time covers all queries, on 4 threads of a busy Apple M5 Pro.
+> Search time covers all queries, with 512 candidates for each, on 4 threads of an Apple M5 Pro.
 
 What pieces attack says more about a tactic than where they stand.
 Both are far better than chance, and still most neighbors need a different tactic, so read the results as suggestions.
@@ -103,6 +103,8 @@ uv run chess.py
 uv run chess.py --metric attack-overlap --count 200000
 ```
 
+Add `--expansion 128` to keep fewer candidates in sight, which is faster but misses more of the nearest puzzles.
+
 The puzzles are in the public domain, released by Lichess under [Creative Commons CC0](https://creativecommons.org/publicdomain/zero/1.0/).
 
 ## In C++
@@ -120,7 +122,7 @@ USearch compiles any type of yours into its graph, and asks your metric which bo
 ```cpp
 us::basic::ram_index<board_t, u32_t, u32_t, f32_t> index;
 index.insert(boards, keys, metric, {}, context, {connectivity_k}, {expansion_k});
-index.search(board, {candidates_k}, metric, context);
+index.search(board, {expansion}, metric, context);
 ```
 
 Our C++23 metric compares two boards square by square.
@@ -165,14 +167,14 @@ That is the __piece overlap__ of the Python version.
 Chessboards are a discrete surface without gradients, where one move can change everything.
 A search moves to whichever neighbor is closer to the query, so the metric has to bring a slope of its own, with many small differences and few ties:
 
-| Seen from a query             | Piece overlap | Capture threats |
-| :---------------------------- | ------------: | --------------: |
-| Distances to 100,000 boards   |           193 |          56,230 |
-| 10th nearest ties with 11th   |         61.6% |            0.6% |
-| Median after 1 random move    |          0.11 |            0.24 |
-| Median after 4 random moves   |          0.33 |            0.57 |
-| Median after 8 random moves   |          0.50 |            0.71 |
-| Median of all boards          |          0.91 |            0.94 |
+| Seen from a query           | Piece overlap | Capture threats |
+| :-------------------------- | ------------: | --------------: |
+| Distances to 100,000 boards |           193 |          56,230 |
+| 10th nearest ties with 11th |         61.6% |            0.6% |
+| Median after 1 random move  |          0.11 |            0.24 |
+| Median after 4 random moves |          0.33 |            0.57 |
+| Median after 8 random moves |          0.50 |            0.71 |
+| Median of all boards        |          0.91 |            0.94 |
 
 > Moves of both sides count, and the same side stays up the board.
 
@@ -181,10 +183,10 @@ On the same 1,000,000 puzzles and 2,000 queries as above, walking the graph:
 | Neighbors picked by | Shared tactic | Error | Recall@10 | Graph search | Exact scan |
 | :------------------ | ------------: | ----: | --------: | -----------: | ---------: |
 | Random pairs        |          8.1% |  0.2% |         … |            … |          … |
-| Piece overlap       |         26.0% |  0.6% |     99.4% |       0.37 s |     3.64 s |
-| Capture threats     |         33.8% |  0.7% |     98.9% |       0.52 s |     5.57 s |
+| Piece overlap       |         26.0% |  0.6% |     99.4% |       0.37 s |      3.6 s |
+| Capture threats     |         33.8% |  0.7% |     98.9% |       0.52 s |      5.6 s |
 
-> Single runs on 4 threads of a busy Apple M5 Pro, where linking the graph took about 2 minutes per metric.
+> On 4 threads of an Apple M5 Pro, where linking the graph took about 2 minutes per metric.
 
 Compared query by query, capture threats gains 7.8 points, with an error of 0.5.
 The points were picked on other puzzles.
@@ -204,7 +206,7 @@ If you write a metric of your own, watch for these:
 - __Measure recall__ against a scan by the same metric.
   A graph that suits one metric may lose neighbors by another, and a wider walk brings them back.
 
-Built-in metrics remain the faster choice for plain bits, as USearch compares many queries with many boards at once.
+Built-in metrics remain the faster choice for scanning plain bits, as USearch compares many queries with many boards at once.
 
 The program compiles with GCC 15, Clang 22 and Apple Clang, while Windows is untested:
 

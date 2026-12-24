@@ -120,9 +120,6 @@ using bytes_view_t = std::span<std::byte const>;
 /** How many neighbors of every query are scored. */
 constexpr std::size_t neighbors_k = 10;
 
-/** How many boards a walk keeps in sight, sparing some for puzzles from the game of the query. */
-constexpr std::size_t candidates_k = 512;
-
 /** How many neighbors every board links to, and among how many candidates it picks them. */
 constexpr std::size_t connectivity_k = 32, expansion_k = 128;
 
@@ -296,7 +293,7 @@ int capture_gain(std::size_t victim, attackers_t attackers, attackers_t const& d
     if (cheapest == attackers.end()) return 0;
     --*cheapest;
     std::size_t const taker = static_cast<std::size_t>(cheapest - attackers.begin());
-    return std::max(0, values[victim] - capture_gain(taker, defenders, attackers));
+    return (std::max)(0, values[victim] - capture_gain(taker, defenders, attackers));
 }
 
 /** Finds the state of every square by the pieces that reach it, and the squares near the kings. */
@@ -389,7 +386,7 @@ columns_t columns_of(sz::string_view_t line) noexcept {
 sz::string_view_t game_of(puzzle_t const& puzzle) noexcept {
     constexpr sz::string_view_t site = "https://lichess.org/", folder = "game/";
     sz::string_view_t const link = columns_of(puzzle.line).game_link,
-                            path = link.substr(std::min(link.size(), site.size()));
+                            path = link.substr((std::min)(link.size(), site.size()));
     return path.substr(path.substr(0, folder.size()) == folder ? folder.size() : 0).substr(0, 8);
 }
 
@@ -585,7 +582,7 @@ struct searcher {
         // Batches become visible in order, so small ones would leave threads waiting for each other
         constexpr std::size_t batch_k = 64;
         auto const insert = [&](std::size_t batch, fu::thread_in_domain_t at) noexcept {
-            std::size_t const first = batch * batch_k, count = std::min(batch_k, dataset.puzzles.size() - first);
+            std::size_t const first = batch * batch_k, count = (std::min)(batch_k, dataset.puzzles.size() - first);
             std::array<board_t, batch_k> boards;
             std::array<u32_t, batch_k> keys;
             for (std::size_t const row : std::views::iota(0uz, count)) {
@@ -615,7 +612,7 @@ struct searcher {
         return us::util::status_code_t::malformed_k;
     }
 
-    ranking_t search(std::string_view name, traversal_t traversal) noexcept(false) {
+    ranking_t search(std::string_view name, traversal_t traversal, std::size_t expansion) noexcept(false) {
         std::size_t const queries = dataset.queries.size();
         ranking_t ranking {name, neighbor_rows<nk::u32_t>(queries), neighbor_rows<nk::f32_t>(queries)};
         auto const answer = [&](std::size_t query, fu::thread_in_domain_t at) noexcept {
@@ -623,8 +620,8 @@ struct searcher {
             board_t const board = metric_type_::weigh(board_of(dataset.queries[query]));
             us::util::dummy_predicate_t any;
             worker.note(traversal == traversal_t::walk_k
-                            ? index.search(board, {candidates_k}, worker.metric, worker.context).status
-                            : index.scan(board, candidates_k, any, any, worker.metric, worker.context).status);
+                            ? index.search(board, {expansion}, worker.metric, worker.context).status
+                            : index.scan(board, expansion, any, any, worker.metric, worker.context).status);
             worker.note(keep_neighbors(worker, query, ranking));
         };
         require_success(pool.for_n_dynamic(queries, answer), "find enough puzzles from other games");
@@ -644,18 +641,19 @@ double recall_of(ranking_t const& walked, ranking_t const& exact) noexcept {
 
 /** Links all puzzles into a graph by one metric, and walks it to the neighbors of every query. */
 template <points_t const& points_>
-ranking_t rank_by(std::string_view name, dataset_t const& dataset, fu::pool_t& pool) noexcept(false) {
+ranking_t rank_by(std::string_view name, dataset_t const& dataset, std::size_t expansion,
+                  fu::pool_t& pool) noexcept(false) {
     searcher<board_metric<points_>> searcher {dataset, pool};
     time_point_t start = steady_clock_t::now();
     searcher.build();
     std::println("{}:\n- Linked all puzzles in {:.1f} s", name, seconds_since(start));
 
     start = steady_clock_t::now();
-    ranking_t walked = searcher.search(name, traversal_t::walk_k);
+    ranking_t walked = searcher.search(name, traversal_t::walk_k, expansion);
     std::println("- Walked the graph for all queries in {:.2f} s", seconds_since(start));
 
     start = steady_clock_t::now();
-    walked.recall = recall_of(walked, searcher.search(name, traversal_t::scan_k));
+    walked.recall = recall_of(walked, searcher.search(name, traversal_t::scan_k, expansion));
     std::println("- Scanned all puzzles in {:.2f} s, to measure recall", seconds_since(start));
     return walked;
 }
@@ -670,10 +668,11 @@ metric_t parse_metric(sz::string_view_t name) noexcept(false) {
 }
 
 /** Chooses between graphs compiled for each metric, so that comparing boards never branches. */
-ranking_t rank_by(metric_t metric, dataset_t const& dataset, fu::pool_t& pool) noexcept(false) {
+ranking_t rank_by(metric_t metric, dataset_t const& dataset, std::size_t expansion, fu::pool_t& pool) noexcept(false) {
     switch (metric) {
-    case metric_t::piece_overlap_k: return rank_by<piece_overlap_points_k>("piece overlap", dataset, pool);
-    case metric_t::capture_threats_k: return rank_by<capture_threats_points_k>("capture threats", dataset, pool);
+    case metric_t::piece_overlap_k: return rank_by<piece_overlap_points_k>("piece overlap", dataset, expansion, pool);
+    case metric_t::capture_threats_k:
+        return rank_by<capture_threats_points_k>("capture threats", dataset, expansion, pool);
     }
     std::unreachable();
 }
@@ -777,12 +776,13 @@ cxxopts::Options describe_options() noexcept(false) {
     auto const number = [](char const* fallback) noexcept(false) {
         return cxxopts::value<std::size_t>()->default_value(fallback);
     };
-    options.add_options()                                                                                     //
-        ("puzzles", "CSV file with Lichess puzzles", text("lichess_db_puzzle.csv"))                           //
-        ("count", "Puzzles to index", number("1000000"))                                                      //
-        ("queries", "Held-out puzzles to search for, following the indexed ones", number("2000"))             //
-        ("metric", "Metrics to compare, the first being the baseline", text("piece-overlap,capture-threats")) //
-        ("threads", "CPU threads, or 0 for all cores", number("0"))                                           //
+    options.add_options()                                                                                            //
+        ("puzzles", "CSV file with Lichess puzzles", text("lichess_db_puzzle.csv"))                                  //
+        ("count", "Puzzles to index", number("1000000"))                                                             //
+        ("queries", "Held-out puzzles to search for, following the indexed ones", number("2000"))                    //
+        ("metric", "Metrics, baseline first: piece-overlap, capture-threats", text("piece-overlap,capture-threats")) //
+        ("expansion", "Puzzles a search keeps in sight per query", number("512"))                                    //
+        ("threads", "CPU threads, or 0 for all cores", number("0"))                                                  //
         ("help", "Print this help");
     return options;
 }
@@ -795,8 +795,10 @@ int main(int argc, char** argv) try {
         return EXIT_SUCCESS;
     }
     std::size_t const count = arguments["count"].as<std::size_t>(), queries = arguments["queries"].as<std::size_t>();
-    if (count < candidates_k || !queries)
-        throw std::invalid_argument(std::format("Expected at least {} puzzles and one query", candidates_k));
+    std::size_t const expansion = arguments["expansion"].as<std::size_t>();
+    if (expansion < neighbors_k || expansion > count)
+        throw std::invalid_argument(std::format("--expansion must be at least {}, and at most --count", neighbors_k));
+    if (!queries) throw std::invalid_argument("Expected at least one query");
     st::vector<metric_t> metrics;
     sz::string_view_t const names = arguments["metric"].as<std::string>();
     for (sz::string_view_t const name : sz::split(names, ","))
@@ -818,7 +820,7 @@ int main(int argc, char** argv) try {
 
     st::vector<ranking_t> rankings;
     for (metric_t const metric : metrics)
-        require(rankings.push_back(rank_by(metric, dataset, pool)), "keep the ranking");
+        require(rankings.push_back(rank_by(metric, dataset, expansion, pool)), "keep the ranking");
     print_scores(dataset, rankings);
     print_example(dataset, rankings[rankings.size() - 1]);
     return EXIT_SUCCESS;

@@ -29,7 +29,7 @@
 #include <cstdio>  // `std::fopen`, `std::fread`, `stderr`
 #include <cstdlib> // `EXIT_SUCCESS`, `EXIT_FAILURE`
 
-#include <algorithm>  // `std::ranges::partial_sort_copy`, `std::ranges::adjacent_find`, `std::min`
+#include <algorithm>  // `std::ranges::partial_sort_copy`, `std::ranges::adjacent_find`, `std::ranges::min`
 #include <array>      // `std::array`
 #include <chrono>     // `std::chrono::steady_clock`
 #include <exception>  // `std::exception`
@@ -43,6 +43,7 @@
 #include <span>       // `std::span`
 #include <stdexcept>  // `std::runtime_error`
 #include <string>     // `std::string`
+#include <vector>     // `std::vector`
 
 #include <cxxopts.hpp> // `cxxopts::Options`, `cxxopts::value`
 
@@ -70,9 +71,6 @@ using file_t = std::unique_ptr<std::FILE, decltype([](std::FILE* file) noexcept 
 
 /** Entries of each row of @c C compared with the largest exact ones. */
 constexpr std::size_t largest_entries_per_row_k = 10;
-
-/** Candidates a walk keeps, from the fastest product to the most complete one. */
-constexpr std::size_t graph_expansions_k[] = {16, 32, 64, 128, 256, 512};
 
 /** Throws the @p problem if a status of any library reports a failure. */
 template <typename status_type_>
@@ -146,7 +144,7 @@ template <typename stored_type_, typename value_type_, typename narrow_type_>
 void read_narrowed(file_t const& file, std::span<value_type_> values, narrow_type_ narrow) noexcept(false) {
     std::array<stored_type_, 4096> buffer;
     while (!values.empty()) {
-        std::span<stored_type_> const stored = std::span(buffer).first(std::min(buffer.size(), values.size()));
+        std::span<stored_type_> const stored = std::span(buffer).first((std::min)(buffer.size(), values.size()));
         read_values(file, stored);
         narrow(stored, values.first(stored.size()));
         values = values.subspan(stored.size());
@@ -159,7 +157,7 @@ void read_narrowed(file_t const& file, std::span<value_type_> values, narrow_typ
     std::array<std::size_t, 3> sizes;
     read_values<std::size_t>(file, sizes);
     auto const [rows_count, columns_count, entries_count] = sizes;
-    if (!rows_count || rows_count > std::numeric_limits<std::uint32_t>::max())
+    if (!rows_count || rows_count > (std::numeric_limits<std::uint32_t>::max)())
         throw std::runtime_error("Row numbers must fit in 32 bits");
     if (!columns_count || columns_count > 65536) throw std::runtime_error("Column numbers must fit in 16 bits");
 
@@ -378,7 +376,7 @@ void link_rows_into_graph(sparse_index_t& index, sparse_matrix_t const& b, std::
     // Batches end in the order they start, so tiny ones would leave threads waiting for each other
     constexpr std::size_t batch_k = 64;
     auto const insert = [&](std::size_t batch, fu::thread_in_domain_t at) noexcept {
-        std::size_t const first = batch * batch_k, count = std::min(batch_k, b.rows_count() - first);
+        std::size_t const first = batch * batch_k, count = (std::min)(batch_k, b.rows_count() - first);
         std::array<sparse_row_t, batch_k> rows;
         std::array<std::uint32_t, batch_k> keys;
         std::iota(keys.begin(), keys.end(), static_cast<std::uint32_t>(first));
@@ -402,7 +400,7 @@ void walk_graph_for_row(sparse_index_t& index, sparse_row_t row, std::size_t exp
     if (us::util::failed(status)) return;
     worker.report.distances += found.telemetry.computed_distances;
     for (sparse_index_t::scored_node_t const result :
-         worker.context.results | std::views::take(std::min(found.count, largest_entries_per_row_k)))
+         worker.context.results | std::views::take((std::min)(found.count, largest_entries_per_row_k)))
         worker.report.matches += std::size_t {
             std::ranges::contains(top_rows, nk::u32_t {index.key_of(result.node_id).value})};
 }
@@ -465,6 +463,8 @@ int main(int argc, char** argv) try {
     cxxopts::OptionAdder add_option = options.add_options();
     add_option("left", "CSR file with A", cxxopts::value<std::string>()->default_value("queries.dev.csr"));
     add_option("right", "CSR file with B", cxxopts::value<std::string>()->default_value("base_small.csr"));
+    add_option("expansion", "Candidates that walks keep, separated by commas",
+               cxxopts::value<std::vector<std::size_t>>()->default_value("16,32,64,128,256,512"));
     add_option("threads", "CPU threads, 0 for all cores", cxxopts::value<std::size_t>()->default_value("0"));
     add_option("help", "Print this help");
     cxxopts::ParseResult const arguments = options.parse(argc, argv);
@@ -472,6 +472,8 @@ int main(int argc, char** argv) try {
         std::println("{}", options.help());
         return EXIT_SUCCESS;
     }
+    std::vector<std::size_t> const expansions = arguments["expansion"].as<std::vector<std::size_t>>();
+    if ((std::ranges::min)(expansions) == 0) throw std::runtime_error("--expansion must be above zero");
 
     sparse_matrix_t const a = read_matrix(arguments["left"].as<std::string>());
     sparse_matrix_t const b = read_matrix(arguments["right"].as<std::string>());
@@ -499,7 +501,7 @@ int main(int argc, char** argv) try {
     std::println("Candidates Recall@10  Captured ‖C‖²  Computed C  Distances/row    Rows/s");
     std::print("{:<10}", "exact");
     print_product(exact.report, exact.report, a.rows_count(), b.rows_count(), exact_seconds);
-    for (std::size_t const expansion : graph_expansions_k) {
+    for (std::size_t const expansion : expansions) {
         start = steady_clock_t::now();
         product_report_t const sampled = multiply_through_graph(a, index, expansion, exact.top_rows, workers, pool);
         std::print("{:<10}", expansion);

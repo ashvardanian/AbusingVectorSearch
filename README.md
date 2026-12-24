@@ -24,4 +24,4 @@ cd AbusingVectorSearch/stocks-covariance
 uv run stocks.py --help
 ```
 
-Exact baselines and most of the math come from [NumKong](https://github.com/ashvardanian/NumKong), string processing from [StringZilla](https://github.com/ashvardanian/StringZilla), and multi-threading from [ForkUnion](https://github.com/ashvardanian/ForkUnion).
+Exact baselines and most of the math come from [NumKong](https://github.com/ashvardanian/NumKong), string processing from [StringZilla](https://github.com/ashvardanian/StringZilla), containers from [SmashTable](https://github.com/ashvardanian/SmashTable), and multi-threading from [ForkUnion](https://github.com/ashvardanian/ForkUnion).
