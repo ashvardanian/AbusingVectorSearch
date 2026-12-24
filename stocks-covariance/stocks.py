@@ -249,6 +249,8 @@ def compare_views(market: Market, device: Device, executor: Executor) -> tuple[n
         stored = store(rows)
         index = build_index(stored, device, executor)
         approximate = find_neighbors(index, executor, arena, stored)
+        # Idle threads would otherwise spin
+        executor.drain()
         exact = find_exact_neighbors(stored, stored)
         recall = (approximate[:, :, None] == exact[:, None, :]).any(axis=2).mean()
         exact_share = same_industry_share(exact, industries)
