@@ -94,10 +94,10 @@ function renderPost(index, { id, text }, distance, quote) {
 
   const paragraph = document.createElement("p");
   const shown = unescapeHtml(text.replaceAll("<p>", " ").replaceAll("\n", " "));
-  for (const part of index.highlightSharedWindows(shown, quote)) {
-    const node = document.createElement(part.matches ? "mark" : "span");
-    node.textContent = part.text;
-    paragraph.append(node);
+  for (const { before, shared } of index.highlightSharedWindows(shown, quote)) {
+    const mark = document.createElement("mark");
+    mark.textContent = shared;
+    paragraph.append(before, mark);
   }
 
   const item = document.createElement("li");

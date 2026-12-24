@@ -50,32 +50,34 @@ struct closest_post_t {
     double distance;
 };
 
-/** A run of a post that is either all shared with the quote, or not at all. */
-struct post_part_t {
-    std::string text;
-    bool matches;
+/** Text that a post shares with the quote, after the text that it doesn't. */
+struct shared_part_t {
+    std::string before;
+    std::string shared;
 };
 
-[[noreturn]] void throw_error(char const* reason) { javascript_t::global("Error").new_(std::string(reason)).throw_(); }
+[[noreturn]] void throw_error(char const* reason) noexcept(false) {
+    javascript_t::global("Error").new_(std::string(reason)).throw_();
+}
 
 /** Keys are big-endian, and WebAssembly is little-endian. */
-usearch_key_t key_of_row(std::uint64_t row) {
+usearch_key_t key_of_row(std::uint64_t row) noexcept {
     return std::bit_cast<usearch_key_t>(std::array<std::uint64_t, 2> {0, std::byteswap(row)});
 }
 
-std::size_t row_of_key(usearch_key_t key) {
+std::size_t row_of_key(usearch_key_t key) noexcept {
     auto const [high, low] = std::bit_cast<std::array<std::uint64_t, 2>>(key);
     return static_cast<std::size_t>(std::byteswap(low));
 }
 
 /** Views one text as a batch, whose @p offsets are zero and its size. */
-tape_t tape_of_text(sz::string_view_t text, offsets_t const& offsets) {
+tape_t tape_of_text(sz::string_view_t text, offsets_t const& offsets) noexcept {
     return {reinterpret_cast<std::uint8_t const*>(text.data()), offsets};
 }
 
 class post_index_t {
   public:
-    post_index_t() {
+    post_index_t() noexcept(false) {
         usearch_sequence_init_ram_t arguments {};
         arguments.metric = usearch_sequence_metric_utf8_containment_k;
         auto [index, index_status] = us::sequence_index_t::init_ram(arguments);
@@ -87,7 +89,7 @@ class post_index_t {
     }
 
     /** Copies the @p text into the graph, to be found as @p row. */
-    void insert(std::size_t row, std::string const& text) {
+    void insert(std::size_t row, std::string const& text) noexcept(false) {
         usearch_key_t const key = key_of_row(row);
         us::status_t const status = index_.insert({&key, 1}, tape_of_text(text, {0, text.size()}),
                                                   {.expansion_factor = graph_expansion_k});
@@ -95,7 +97,7 @@ class post_index_t {
     }
 
     /** Finds the @p wanted posts holding most of the @p quote. */
-    javascript_t search(std::string const& quote, std::size_t wanted) {
+    javascript_t search(std::string const& quote, std::size_t wanted) noexcept(false) {
         auto const [found, status] = index_.search(tape_of_text(quote, {0, quote.size()}), wanted, arena_,
                                                    {.expansion_factor = graph_expansion_k});
         if (status.failed()) throw_error(status.note);
@@ -107,32 +109,27 @@ class post_index_t {
         return posts;
     }
 
-    /** Cuts the @p post into the parts it shares with the @p quote, in any case, and the rest. */
-    javascript_t highlight_shared_windows(std::string const& post, std::string const& quote) {
+    /** Cuts the @p post after each part it shares with the @p quote, ignoring case. */
+    javascript_t highlight_shared_windows(std::string const& post, std::string const& quote) noexcept(false) {
         find_windows_(post, quote);
         javascript_t parts = javascript_t::array();
-        auto const show = [&](post_part_t const& part) {
-            if (!part.text.empty()) parts.call<void>("push", part);
-        };
-        std::size_t shown = 0, start = 0, end = 0;
-        for (sz_match_t const& match : matches_) {
-            if (match.byte_offset > end) {
-                show({post.substr(shown, start - shown), false});
-                show({post.substr(start, end - start), true});
-                shown = end;
-                start = match.byte_offset;
-            }
-            end = (std::max)(end, match.byte_offset + match.byte_length);
+        std::size_t shown = 0;
+        for (auto match = matches_.begin(); match != matches_.end();) {
+            std::size_t const start = match->byte_offset;
+            std::size_t end = start;
+            for (; match != matches_.end() && match->byte_offset <= end; ++match)
+                end = (std::max)(end, match->byte_offset + match->byte_length);
+            parts.call<void>("push",
+                             shared_part_t {post.substr(shown, start - shown), post.substr(start, end - start)});
+            shown = end;
         }
-        show({post.substr(shown, start - shown), false});
-        show({post.substr(start, end - start), true});
-        show({post.substr(end), false});
+        parts.call<void>("push", shared_part_t {post.substr(shown), {}});
         return parts;
     }
 
   private:
     /** Fills @c matches_ with every window of the @p quote in the @p post, from first to last. */
-    void find_windows_(sz::string_view_t post, sz::string_view_t quote) {
+    void find_windows_(sz::string_view_t post, sz::string_view_t quote) noexcept(false) {
         windows_.clear();
         while (true) {
             std::size_t const length = sz::utf8_seek(quote, window_characters_k);
@@ -163,9 +160,9 @@ EMSCRIPTEN_BINDINGS(quotes) {
     emscripten::value_object<closest_post_t>("ClosestPost")
         .field("row", &closest_post_t::row)
         .field("distance", &closest_post_t::distance);
-    emscripten::value_object<post_part_t>("PostPart")
-        .field("text", &post_part_t::text)
-        .field("matches", &post_part_t::matches);
+    emscripten::value_object<shared_part_t>("SharedPart")
+        .field("before", &shared_part_t::before)
+        .field("shared", &shared_part_t::shared);
     emscripten::class_<post_index_t>("PostIndex")
         .constructor()
         .function("insert", &post_index_t::insert)
