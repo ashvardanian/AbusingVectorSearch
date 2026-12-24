@@ -12,6 +12,8 @@ if (NOT CMAKE_BUILD_TYPE)
 endif ()
 
 set(USEARCH_DENSE_DTYPES "f16;bf16" CACHE STRING "The only storage types compiled into USearch")
+set(NUMKONG_FAMILIES "sparse" CACHE STRING "The only kernel families compiled into NumKong")
+set(NUMKONG_DTYPES "bf16;u16" CACHE STRING "The only types compiled into NumKong")
 
 include(FetchContent)
 FetchContent_Declare(

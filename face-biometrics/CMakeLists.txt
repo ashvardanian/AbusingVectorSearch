@@ -14,6 +14,9 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(USEARCH_DENSE_DTYPES "f16" CACHE STRING "The only storage type compiled into USearch")
+set(NUMKONG_FAMILIES "dot;spatial" CACHE STRING "The only kernel families compiled into NumKong")
+set(NUMKONG_DTYPES "f32" CACHE STRING "The only types compiled into NumKong")
+set(STRINGZILLA_FAMILIES "compare;find" CACHE STRING "The only kernel families compiled into StringZilla")
 
 # USearch fetches the libraries it builds on, ForkUnion among them, so its submodules would repeat the download.
 include(FetchContent)

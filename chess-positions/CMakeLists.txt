@@ -11,6 +11,10 @@ if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif ()
 
+set(NUMKONG_FAMILIES "reduce" CACHE STRING "The only kernel families compiled into NumKong")
+set(NUMKONG_DTYPES "f64" CACHE STRING "The only types compiled into NumKong")
+set(STRINGZILLA_FAMILIES "compare;find" CACHE STRING "The only kernel families compiled into StringZilla")
+
 include(FetchContent)
 FetchContent_Declare(
     usearch SYSTEM

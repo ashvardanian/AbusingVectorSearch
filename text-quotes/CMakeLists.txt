@@ -22,6 +22,7 @@ set(USEARCH_MARCH "v128" CACHE STRING "")
 set(USEARCH_MULTIVERSIONED OFF CACHE BOOL "")
 set(USEARCH_DENSE_DTYPES "" CACHE STRING "")
 set(USEARCH_SEQUENCE_METRICS "utf8-containment" CACHE STRING "")
+set(STRINGZILLA_FAMILIES "compare;find;substrings;utf8_runes" CACHE STRING "")
 # Texts need no spatial kernels, which fail to compile under Emscripten
 add_compile_definitions(NUMKONG_FAMILY_SPATIALS=0)
 
