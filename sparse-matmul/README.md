@@ -174,8 +174,7 @@ So it only makes sense when many products share the same `B`.
 `matmul.c99` and `matmul.f90` compute the same sparse `C`, but keep `B` on an SSD, so it can be larger than memory.
 The first command links the rows of `B` into graphs, one after another, and saves each with a copy of its rows.
 The second one walks them, reading small pieces from all over the SSD, while a dense product reads all of `B` once, in order.
-So walks only pay off for few rows of `A`, or a `B` far larger than here.
-With 1,000 rows of `A`, they can read more than all of `B`, and take longer:
+So walks pay off most for few rows of `A`, and with many of them, long walks take more time than a dense product:
 
 ```c
 // Traditional: read every row of B, a tile at a time, and compute all entries of C
@@ -194,30 +193,50 @@ usearch_dense_multiply(&(usearch_dense_multiply_t) {.index = index,
 
 Fortran makes the same calls through `usearch.f90`, a module that describes the C interface of USearch.
 Both write `C` in the same CSR layout as the inputs of `matmul.cpp`, but the entries of a row aren't sorted by column.
-The table compares them with a dense product:
+The table compares them with a dense product, over measurements like the synthetic ones above, but far more of them:
 
-| Rows of `A` | MKL, time | USearch, time | MKL, read | USearch, read | Ten largest found |
-| ----------: | --------: | ------------: | --------: | ------------: | ----------------: |
-|           1 |         … |             … |    4.0 GB |             … |                 … |
-|         100 |         … |             … |    4.0 GB |             … |                 … |
-|       1,000 |         … |             … |    4.0 GB |             … |                 … |
+| Rows of `A` | MKL, time | Walk of 64 | Walk of 256 | MKL, read | Walk of 64 | Walk of 256 |
+| ----------: | --------: | ---------: | ----------: | --------: | ---------: | ----------: |
+|           1 |     3.0 s |      0.2 s |       0.2 s |   20.5 GB |     0.2 GB |      0.2 GB |
+|          10 |     3.0 s |      0.3 s |       0.5 s |   20.5 GB |     0.5 GB |      0.9 GB |
+|         100 |     3.6 s |      1.5 s |       3.1 s |   20.5 GB |     3.1 GB |      6.4 GB |
+|       1,000 |    24.7 s |     13.5 s |      29.5 s |   20.5 GB |    28.7 GB |     62.0 GB |
 
-> 10 million images in `f16`, on an Intel Core i9-13950HX with a Crucial T710 and 20 threads, with walks of 256.
-> Every run starts with nothing cached.
+> 10 million measurements of 1,000 signals in `f16`, with 1,024 columns, on an Intel Core i9-13950HX with a Crucial T710 and 20 threads.
+> Every run starts with nothing cached, and its time includes opening the files.
+
+Both walks win up to 100 rows of `A`, and by the most for a single one.
+With 1,000 rows, a walk of 64 is still faster, although it reads more than all of `B`, but a walk of 256 is slower than MKL.
+
+Here every signal has 10,000 measurements, so walks miss many of them, and shorter ones miss more.
+Still, all of them are closer to the product without noise than the dense one:
+
+| Way to multiply       | Types         | Entries per row | Without noise |   Time |
+| :-------------------- | :------------ | --------------: | ------------: | -----: |
+| Only zeros            |               |               0 |         0.032 |        |
+| MKL                   | `f16` → `f32` |      10,000,000 |         0.054 | 24.7 s |
+| USearch, walk of 64   | `f16` → `f32` |           6,100 |         0.026 | 13.5 s |
+| USearch, walk of 256  | `f16` → `f32` |          13,000 |         0.019 | 29.5 s |
+| USearch, walk of 1024 | `f16` → `f32` |          29,000 |         0.013 | 66.5 s |
+
+> The same input, with 1,000 rows of `A`.
 
 The dense way is oneMKL 2026.3, whose `cblas_gemm_f16f16f32` also takes `f16` rows and returns `f32`.
-That comparison program isn't included here.
+Neither that program nor the one that makes the input is included here.
 
-The graph has to be linked first, and only then does it need little memory:
+The graphs have to be linked first, which takes far longer than any product here, and far more memory:
 
-| Step                          |  Time |  Memory | Written to the SSD |
-| :---------------------------- | ----: | ------: | -----------------: |
-| Linking `B`                   | 225 s | 12.8 GB |             5.4 GB |
-| Multiplying 1,000 rows of `A` |     … |       … |                  … |
+| Step                          | One graph | All four |  Memory | Written to the SSD |
+| :---------------------------- | --------: | -------: | ------: | -----------------: |
+| Linking `B`                   |     252 s |  1,014 s |  9.6 GB |                    |
+| Refining the links            |      14 s |     55 s |  9.7 GB |                    |
+| Saving the graphs             |       4 s |     17 s | 12.8 GB |              22 GB |
+| Multiplying 1,000 rows of `A` |           |     30 s |  0.8 GB |             0.1 GB |
 
-> The same PC, with all 10 million rows in one graph.
+> The same PC and input, with walks of 256.
 
-Larger matrices are split into graphs of 10 million rows, so linking never takes more memory, but every walk then visits all of them.
+Refining adds about 5% to the time of linking, and lets walks find more of the rows close to them: without it, the error of a walk of 256 is 0.024 instead of 0.019.
+Larger matrices are split into graphs of 2.5 million rows, so with 1,024 columns linking takes 12.8 GB of memory for any number of rows, but every walk then visits all graphs.
 
 ## Sparse Columns
 
@@ -322,7 +341,7 @@ for name in ("base.10M", "query.10K"):
             narrow.write(np.frombuffer(block, np.float32).astype(np.float16).tobytes())
 ```
 
-Then link the 10 million images, which takes 12.8 GB of memory, and multiply:
+Then link the 10 million images, and multiply:
 
 ```sh
 cmake -B build_release && cmake --build build_release --target matmul_c99

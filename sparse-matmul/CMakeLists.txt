@@ -48,7 +48,7 @@ target_link_libraries(
 add_executable(matmul_c99 matmul.c99)
 set_source_files_properties(matmul.c99 PROPERTIES LANGUAGE C)
 set_target_properties(matmul_c99 PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-target_link_libraries(matmul_c99 PRIVATE usearch::static forkunion::static)
+target_link_libraries(matmul_c99 PRIVATE usearch::static)
 
 # The same program in Fortran, on OpenMP threads
 include(CheckLanguage)
