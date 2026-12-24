@@ -205,20 +205,24 @@ def find_nearest(eyes: Doubles, targets: Doubles) -> NDArray[np.bool_]:
     return found
 
 
-def scan_visible(grid: Grid, eye: Doubles, targets: Doubles, metres: float) -> NDArray[np.bool_]:
-    """Follow the straight line from one eye to every target within `metres`, checking that nothing rises above it."""
-    start = np.array(TO_EARTH_CENTERED.transform(*eye))
-    offsets = np.column_stack(TO_EARTH_CENTERED.transform(*targets.T)) - start
-    distances = np.linalg.norm(offsets, axis=1)
+def scan_visible(grid: Grid, eyes: Doubles, targets: Doubles, metres: float) -> NDArray[np.bool_]:
+    """Walk along all sight lines up to `metres` long at once, leaving each when something rises above it."""
+    starts, ends = (np.column_stack(TO_EARTH_CENTERED.transform(*places.T)) for places in (eyes, targets))
+    distances = np.sqrt(nk.sqeuclideans3d(starts, ends))
     visible = distances <= metres
-    for row in np.flatnonzero(visible):
-        distance = distances[row]
-        along = np.arange(STEP_METRES, distance, STEP_METRES) / distance
-        line = start[:, None] + offsets[row][:, None] * along
-        latitudes, longitudes, altitudes = TO_EARTH_CENTERED.transform(*line, direction="INVERSE")
+    rows, columns = np.nonzero(visible)
+    lengths = distances[rows, columns]
+    directions = (ends[columns] - starts[rows]) / lengths[:, None]
+    lines = np.arange(len(lengths))
+    for walked in np.arange(STEP_METRES, metres, STEP_METRES):
+        lines = lines[walked < lengths[lines]]
+        points = starts[rows[lines]] + directions[lines] * walked
+        latitudes, longitudes, altitudes = TO_EARTH_CENTERED.transform(*points.T, direction="INVERSE")
         # Air bends light towards the ground, so the real path arcs above the straight one
-        altitudes += REFRACTION * along * (1 - along) * distance**2 / (2 * EARTH_METRES)
-        visible[row] = not (altitudes < grid.interpolate(latitudes, longitudes)).any()
+        altitudes += REFRACTION * walked * (lengths[lines] - walked) / (2 * EARTH_METRES)
+        blocked = altitudes < grid.interpolate(latitudes, longitudes)
+        visible[rows[lines[blocked]], columns[lines[blocked]]] = False
+        lines = lines[~blocked]
     return visible
 
 
@@ -269,7 +273,7 @@ def main(latitude: float, longitude: float, heading: float, field_of_view: float
         "Not hidden by hills": find(hills_index, executor, eyes, GeospatialRelation.VISIBLE, metres),
         "Not hidden by anything": find(index, executor, eyes, GeospatialRelation.VISIBLE, metres),
     }
-    print_scores(answers, np.stack([scan_visible(surface, eye, targets, metres) for eye in eyes]))
+    print_scores(answers, scan_visible(surface, eyes, targets, metres))
 
 
 if __name__ == "__main__":
