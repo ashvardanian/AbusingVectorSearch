@@ -15,13 +15,15 @@ The short answer is that a graph can be 12x faster than NumPy, if you accept an 
 `C` has M x N entries, and each one sums K products, so the full work is M x N x K.
 Each dimension can be sparse, and every library skips other parts of it:
 
-| Library                          | M, rows of `A` | N, rows of `B`    | K, columns    | Used in     |
-| :------------------------------- | :------------- | :---------------- | :------------ | :---------- |
-| NumPy                            | All            | All               | All           | `matmul.py` |
-| NumKong, dense                   | All            | All               | All           | `matmul.py` |
-| USearch, dense                   | All            | __Closest found__ | All           | `matmul.py` |
-| MKL, cuSPARSE, GraphBLAS: SpGEMM | All            | __Sharing K__     | __Non-zeros__ | …           |
-| cuSPARSE, GraphBLAS: SDDMM       | __Listed__     | __Listed__        | All           | …           |
+| Library                          | M, rows of `A` | N, rows of `B`    | K, columns    | Used in      |
+| :------------------------------- | :------------- | :---------------- | :------------ | :----------- |
+| NumPy                            | All            | All               | All           | `matmul.py`  |
+| NumKong, dense                   | All            | All               | All           | `matmul.py`  |
+| USearch, dense                   | All            | __Closest found__ | All           | `matmul.py`  |
+| USearch, NumKong's sparse dot    | All            | __Closest found__ | __Non-zeros__ | `matmul.cpp` |
+| Gustavson's algorithm            | All            | __Sharing K__     | __Non-zeros__ | `matmul.cpp` |
+| MKL, cuSPARSE, GraphBLAS: SpGEMM | All            | __Sharing K__     | __Non-zeros__ | …            |
+| cuSPARSE, GraphBLAS: SDDMM       | __Listed__     | __Listed__        | All           | …            |
 
 > "Sharing K" skips rows of `B` without a common non-zero column, so the product stays exact.
 > "Listed" computes only the entries of `C` that the caller asks for.
@@ -88,7 +90,42 @@ So a graph only makes sense when many products share the same `B`.
 The sharpness matters just as much.
 A softer softmax spreads its weight over many more rows, and no short walk can stand in for them: with 1 million images and a sharpness of 30, the typical error of a walk of 256 is 42%.
 
-## Running It
+## Sparse Rows
+
+The C++ program also skips along K.
+Every row is a text, every column a word, and [SPLADE](https://github.com/naver/splade) gives a weight to the few words that matter, so over 99% of both inputs are zeros.
+
+USearch has no metric for such rows, but its C++ templates accept any type you can compare.
+A node of the graph is a view of a row, with sorted `u16` columns and `bf16` weights, and NumKong adds up the products of the columns that two rows share:
+
+```cpp
+using sparse_index_t =
+    us::basic::ram_index<sparse_row_t, std::uint32_t, std::uint32_t, nk::f32_t, fu::standard_yield_t>;
+
+nk::sparse_dot(query.columns.data(), row.columns.data(), query.weights.data(), row.weights.data(),
+               query.columns.size(), row.columns.size(), &product, capabilities);
+```
+
+The exact opponent is Gustavson's algorithm, which only visits rows sharing a column.
+There is no softmax here, so the table shows how many of the ten largest entries of every row a walk finds, and how much of the squared norm of `C` its entries hold:
+
+| Way to multiply       | Entries computed | Ten largest found | Squared norm | Rows/s |
+| :-------------------- | ---------------: | ----------------: | -----------: | -----: |
+| Gustavson's algorithm |             100% |              100% |         100% | 33,766 |
+| USearch, walk of 16   |            0.49% |             73.4% |        11.9% | 47,699 |
+| USearch, walk of 32   |            0.75% |             81.2% |        16.6% | 34,987 |
+| USearch, walk of 64   |            1.26% |             87.3% |        23.6% | 20,926 |
+| USearch, walk of 512  |            7.12% |             96.3% |        56.9% |  3,284 |
+
+> 6,980 queries by 100,000 passages of MS MARCO, with 30,109 columns, on 18 threads of an Apple M5 Pro.
+> Medians of eight runs on a busy Mac, where the fastest ran two to three times faster than the slowest.
+
+The entries a walk computes hold far more of the norm than a random sample of the same size would.
+Still, only the shortest walk is clearly faster, by about 1.4x, and it misses a quarter of the largest entries.
+Over 80% of the time goes into intersecting rows, and for one row of `A` that walk reads about 86,000 stored entries, only 3x fewer than the 256,000 matches the exact way adds up.
+Its graph takes 18 seconds to build, against 0.06 to transpose `B` for the exact way, so on a `B` this small and sparse, use the exact one.
+
+## Running Python
 
 You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as both libraries build from source.
 The data is [Yandex Text-to-Image](https://big-ann-benchmarks.com/neurips21.html), licensed under CC BY 4.0.
@@ -114,5 +151,21 @@ To walk on a GPU, build USearch with its kernels, like these for Apple:
 ```sh
 uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all matmul.py --devices metal:0
 ```
+
+## Running C++
+
+You need the same CMake and compiler, and CMake downloads the libraries.
+The data is the sparse track of [BigANN 2023](https://big-ann-benchmarks.com/neurips23.html), and MS MARCO is free for non-commercial use only.
+These commands download 69 MB, build the program, and run it:
+
+```sh
+url=https://storage.googleapis.com/ann-challenge-sparse-vectors/csr
+curl -O $url/base_small.csr.gz -O $url/queries.dev.csr.gz
+gunzip base_small.csr.gz queries.dev.csr.gz
+cmake -B build && cmake --build build --target matmul
+build/matmul
+```
+
+Use `--left` and `--right` to multiply your own files in the same format, and `--threads` to leave some cores free.
 
 Read more in the article on [abusing vector search](https://ashvardanian.com/posts/abusing-vector-search/), or about the engine at https://www.unum.cloud/engines/usearch.
