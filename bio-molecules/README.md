@@ -25,10 +25,11 @@ uv run molecules.py --row 46602 --traversal walk
 
 The default `--traversal scan` scores every molecule on the CPU.
 A `walk` follows links between neighbors and can miss a closer match.
-On a Mac, you can also build the Metal kernels and walk the graph on the GPU.
+GPUs are picked by name, like `--devices metal:0` or `--devices cuda:0,cuda:1`, if USearch is built with their kernels.
+On a Mac, those come from Metal, which can only walk for now.
 
 ```sh
-uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all molecules.py --device metal --traversal walk
+uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all molecules.py --traversal walk --devices metal
 ```
 
 PyArrow reads just the columns it needs from the first row group of the [USearchMolecules example](https://github.com/unum-science/USearchMolecules#dataset-structure) on each run.
@@ -106,6 +107,6 @@ Graph builds can also vary between runs.
 
 At this size the new scan beats both graph walks on both representations.
 The older engine built the graphs faster and its walks were faster, especially for fingerprints.
-The demo builds a graph even for a scan, so fetching data and building indexes take most of the time.
+A scan needs no links, so the demo only builds a graph for a walk, and the download takes most of the time.
 
 Read [Abusing Vector Search](https://ashvardanian.com/posts/abusing-vector-search/) for the other demos.
