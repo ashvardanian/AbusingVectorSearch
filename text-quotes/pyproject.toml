@@ -10,6 +10,7 @@ dependencies = [
   "numpy>=2,<3",
   "pandas>=3,<4",
   "pyarrow>=27,<28",
+  "rank-bm25>=0.2.2,<1",
   "rich>=15,<16",
   "stringzilla>=6.0.0rc1,<7",
   "tokenizers>=0.23,<1",

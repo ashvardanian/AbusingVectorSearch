@@ -1,16 +1,19 @@
 """Find the Hacker News comment you half remember, without running a neural network.
 
-Pick what the texts are compared by, to weigh plain substrings against a trained vocabulary:
+Pick what the texts are compared by, to weigh plain substrings against words and a trained vocabulary:
 
 - `uv run quotes.py --pieces windows` ranks posts by the share of the quote's 5- and 8-byte windows they lack.
 - `uv run quotes.py --pieces tokens` ranks them by the Jaccard distance between their sets of BERT tokens.
+- `uv run quotes.py --pieces words` ranks them by BM25, the usual score of search servers, where rare words count more.
 
 The first is asymmetric, so a long post isn't punished for all the words you didn't quote.
+The last has no graph to walk, and scores every post on the CPU.
 Each library does one step:
 
 - PyArrow keeps all posts in one contiguous buffer, whose strings USearch reads without decoding them.
 - USearch folds the case, stores the texts, and walks a graph over them, comparing windows or packed bits.
 - StringZilla finds every window of the quote in a post in one pass, and Rich colors them to show what matched.
+- Rank-BM25 scores all posts by the words of a quote, after counting the words of every post.
 
 Pick what to do with them:
 
@@ -36,13 +39,14 @@ from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import stringzilla as sz
 from numpy.typing import NDArray
+from rank_bm25 import BM25Okapi
 from rich.console import Console
 from rich.text import Text
 from tokenizers import Tokenizer
@@ -50,8 +54,19 @@ from usearch import DenseIndex, DenseMetric, Executor, Matches, Scalar, Sequence
 from usearch.keys import keys_to_integers
 
 
-type Search = Callable[[pa.Array, int, Traversal], Matches]
-"""Finds the closest posts for every quote, given how many to return and how to reach them."""
+class Found(NamedTuple):
+    """Rows of the closest posts and their distances, with a line per quote and the closest first."""
+
+    rows: NDArray[np.integer]
+    distances: NDArray[np.float32]
+
+
+class Search(NamedTuple):
+    """Finds the closest posts for every quote, given how many to return and how to reach them."""
+
+    find: Callable[[pa.Array, int, Traversal], Found]
+    traversals: tuple[Traversal, ...]
+
 
 Device = Literal["cpu", "gpu"]
 """Processors that can store and search the posts."""
@@ -69,14 +84,21 @@ SCORED_QUOTES = 1000
 """Number of posts misquoted per kind of damage."""
 
 
+def read_matches(matches: Matches) -> Found:
+    """Turn the keys of USearch back into rows."""
+    return Found(keys_to_integers(matches.keys), np.asarray(matches.distances))
+
+
 def index_windows(texts: pa.Array, device: Device, executor: Executor) -> Search:
     """Store the texts themselves, compared by the share of the query's windows they lack."""
     make_index = {"cpu": SequenceIndex.init_ram, "gpu": SequenceIndex.init_vram}[device]
     engine = make_index(SequenceMetric.UTF8_CONTAINMENT).on(executor)
     engine.insert(np.arange(len(texts)), texts, expansion_factor=CANDIDATES)
-    return lambda quotes, wanted, traversal: engine.search(
-        quotes, wanted, expansion_factor=CANDIDATES, traversal=traversal
-    )
+
+    def find(quotes: pa.Array, wanted: int, traversal: Traversal) -> Found:
+        return read_matches(engine.search(quotes, wanted, expansion_factor=CANDIDATES, traversal=traversal))
+
+    return Search(find, (Traversal.WALK, Traversal.SCAN))
 
 
 def index_tokens(texts: pa.Array, device: Device, executor: Executor) -> Search:
@@ -96,15 +118,48 @@ def index_tokens(texts: pa.Array, device: Device, executor: Executor) -> Search:
     make_index = {"cpu": DenseIndex.init_ram, "gpu": DenseIndex.init_vram}[device]
     engine = make_index(TOKEN_BITS, DenseMetric.JACCARD, Scalar.U1X8).on(executor)
     engine.insert(np.arange(len(texts)), pack_tokens(texts), expansion_factor=CANDIDATES, dtype=Scalar.U1X8)
-    return lambda quotes, wanted, traversal: engine.search(
-        pack_tokens(quotes), wanted, expansion_factor=CANDIDATES, traversal=traversal, dtype=Scalar.U1X8
-    )
+
+    def find(quotes: pa.Array, wanted: int, traversal: Traversal) -> Found:
+        bits = pack_tokens(quotes)
+        return read_matches(
+            engine.search(bits, wanted, expansion_factor=CANDIDATES, traversal=traversal, dtype=Scalar.U1X8)
+        )
+
+    return Search(find, (Traversal.WALK, Traversal.SCAN))
 
 
-Pieces = Literal["windows", "tokens"]
+def index_words(texts: pa.Array, device: Device, executor: Executor) -> Search:
+    """Count the posts that hold each word, as BM25 weighs the words of a quote by how rare they are."""
+    if device == "gpu":
+        raise SystemExit("Words are only scored on the CPU, so drop --device gpu")
+
+    # Rank-BM25 does all the work, so the threads of USearch may sleep
+    executor.drain()
+    engine = BM25Okapi([text.casefold().split() for text in texts.to_pylist()])
+
+    def rank(quote: str, wanted: int) -> Found:
+        words = list(set(quote.casefold().split()))
+        scores = engine.get_scores(words)
+        closest = np.argsort(-scores)[:wanted]
+        # No words in common leave no score to divide by
+        best = (engine.k1 + 1) * sum(engine.idf.get(word, 0) for word in words) or 1
+        return Found(closest, 1 - scores[closest] / best)
+
+    def find(quotes: pa.Array, wanted: int, _traversal: Traversal) -> Found:
+        rows, distances = zip(*(rank(quote, wanted) for quote in quotes.to_pylist()), strict=True)
+        return Found(np.stack(rows), np.stack(distances))
+
+    return Search(find, (Traversal.SCAN,))
+
+
+Pieces = Literal["windows", "tokens", "words"]
 """Ways to compare texts by the pieces they share."""
 
-INDEXERS: dict[Pieces, Callable[..., Search]] = {"windows": index_windows, "tokens": index_tokens}
+INDEXERS: dict[Pieces, Callable[..., Search]] = {
+    "windows": index_windows,
+    "tokens": index_tokens,
+    "words": index_words,
+}
 """Function that indexes the texts for each kind of pieces."""
 
 
@@ -137,6 +192,7 @@ DAMAGES = {
     "60% of the words replaced": partial(replace_words, share=0.6),
     "Half of the words misspelled": partial(misspell_words, share=0.5),
     "Only 6 words quoted": partial(keep_excerpt, length=6),
+    "All words misspelled": partial(misspell_words, share=1.0),
 }
 """Ways to misremember a quote."""
 
@@ -148,12 +204,15 @@ def score(search: Search, posts: pd.DataFrame) -> None:
     quotable = [row for row, text in enumerate(texts) if 80 < len(text) < 300 and text.count(" ") > 12]
     sources = random.choice(quotable, SCORED_QUOTES, replace=False)
 
+    def share_found(quotes: pa.Array, traversal: Traversal) -> str:
+        if traversal not in search.traversals:
+            return "…"
+        return f"{np.mean(search.find(quotes, 1, traversal).rows[:, 0] == sources):.1%}"
+
     print(f"{'Source ranked first':30} {'Walk':>6} {'Scan':>6}")
     for name, damage in DAMAGES.items():
         quotes = pa.array([" ".join(damage(texts[source].split(), texts, random)) for source in sources])
-        walked = keys_to_integers(search(quotes, 1, Traversal.WALK).keys)[:, 0]
-        scanned = keys_to_integers(search(quotes, 1, Traversal.SCAN).keys)[:, 0]
-        print(f"{name:30} {np.mean(walked == sources):6.1%} {np.mean(scanned == sources):6.1%}")
+        print(f"{name:30} {share_found(quotes, Traversal.WALK):>6} {share_found(quotes, Traversal.SCAN):>6}")
 
 
 def highlight(post: str, quote: str) -> Text:
@@ -178,11 +237,12 @@ def ask(search: Search, posts: pd.DataFrame) -> None:
     console = Console(highlight=False)
     while True:
         quote = input("Please enter a search query: ")
-        if len(quote) < WINDOW:
+        if len(quote.strip()) < WINDOW:
             continue
         # Hacker News stores its posts as escaped HTML
-        for key, distance in search(pa.array([html.escape(quote)]), 3, Traversal.WALK)[0]:
-            post = posts.iloc[int(key)]
+        found = search.find(pa.array([html.escape(quote)]), 3, search.traversals[0])
+        for row, distance in zip(found.rows[0], found.distances[0], strict=True):
+            post = posts.iloc[int(row)]
             text = html.unescape(post["text"].replace("<p>", " ").replace("\n", " "))
             console.print(f"- {1 - distance:.0%} match:", highlight(text, quote))
             console.print(f"  https://news.ycombinator.com/item?id={post['id']}")

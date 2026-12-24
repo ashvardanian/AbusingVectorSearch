@@ -44,30 +44,43 @@ There is also a second way to compare, `--pieces tokens`, using a vocabulary tra
 It splits texts into the word pieces of BERT, an early language model, and marks them in a short row of bits per comment.
 The Jaccard distance then divides the bits two texts don't share by all the bits either has.
 
+The third way, `--pieces words`, ranks comments the way search servers do, by a formula called BM25.
+Sharing a rare word with a comment counts for much more than sharing "the", and long comments need to share more.
+[`rank_bm25`](https://github.com/dorianbrown/rank_bm25) counts the words of every comment first, and keeps those counts in Python dictionaries:
+
+```python
+engine = BM25Okapi([text.casefold().split() for text in texts])
+scores = engine.get_scores(quote.casefold().split())
+```
+
 ## Results
 
-The score damages known comments in four ways, and counts how often the original ranks first.
+The score damages known comments in five ways, and counts how often the original ranks first.
 "Walk" follows the graph, and "Scan" compares the query with every comment.
 
-Windows were searched on the CPU and on the GPU through Metal, and tokens on the CPU alone:
+Windows were searched on the CPU and on the GPU through Metal, and the others on the CPU alone.
+Words have no graph to walk:
 
-| Damage                       | Windows, Walk | On Metal | Windows, Scan | Tokens, Walk | Tokens, Scan |
-| :--------------------------- | ------------: | -------: | ------------: | -----------: | -----------: |
-| 30% of the words replaced    |         99.1% |    98.9% |         99.8% |        87.3% |        99.7% |
-| 60% of the words replaced    |         59.0% |    59.1% |         64.8% |        59.5% |        72.9% |
-| Half of the words misspelled |        100.0% |    99.9% |        100.0% |       100.0% |       100.0% |
-| Only 6 words quoted          |         96.2% |    95.9% |        100.0% |        26.3% |        26.6% |
+| Damage                       | Windows, Walk | On Metal | Windows, Scan | Tokens, Walk | Tokens, Scan | Words, Walk | Words, Scan |
+| :--------------------------- | ------------: | -------: | ------------: | -----------: | -----------: | ----------: | ----------: |
+| 30% of the words replaced    |         99.1% |    98.9% |         99.8% |        87.3% |        99.7% |           … |      100.0% |
+| 60% of the words replaced    |         59.0% |    59.1% |         64.8% |        59.5% |        72.9% |           … |       99.9% |
+| Half of the words misspelled |        100.0% |    99.9% |        100.0% |       100.0% |       100.0% |           … |      100.0% |
+| Only 6 words quoted          |         96.2% |    95.9% |        100.0% |        26.3% |        26.6% |           … |       98.0% |
+| All words misspelled         |         99.1% |    98.7% |         99.9% |        89.3% |        89.7% |           … |       79.0% |
 
 > 1,000 quotes per row among 87,523 comments, with 1,024 candidates per walk and 2,048 token bits per comment.
 
 - __Short quotes need windows.__
   Jaccard distance punishes a comment for every word you left out, so tokens miss most short quotes, even with a full scan.
-- __Heavy rewording favors tokens.__
-  Once most words are replaced, both ways fail often, and a scan over tokens fails least.
+- __Heavy rewording needs words.__
+  One rare word that you got right is often enough for BM25, while windows and tokens lose the comment among many similar ones.
+- __Typos need windows.__
+  Whole words must start the same, so BM25 fails once every word is misspelled, but most windows between the typos survive.
 - __Paraphrases are out of reach.__
   Both compare spelling and not meaning, so "car" never finds "automobile".
 - __Every window counts the same.__
-  A rare name says more about a comment than "the best", but the built-in metrics can't weigh them differently.
+  A rare name says more about a comment than "the best", but the built-in metrics of USearch can't weigh them differently, as BM25 does.
 
 Comparing text costs more than comparing bits, and a graph doesn't always pay off at this size:
 
@@ -77,8 +90,11 @@ Comparing text costs more than comparing bits, and a graph doesn't always pay of
 | Windows, walk | Metal         |         2.5 ms |
 | Tokens, walk  | 4 CPU threads |         1.2 ms |
 | Tokens, scan  | 4 CPU threads |         0.2 ms |
+| Words, scan   | 1 CPU thread  |         442 ms |
 
 > Rough timings from batches of queries on a busy Apple M5 Pro.
+
+Words need no graph, so the first search starts about two seconds after loading the comments.
 
 A full scan over the token bits is both faster and more accurate than walking their graph.
 Metal makes comparing windows much faster, and finds the original about as often as the CPU.
@@ -95,12 +111,13 @@ The whole file takes 15 GB, and its first 80 MB are enough, as the script reads 
 curl -L -r 0-79999999 -o posts.csv https://huggingface.co/datasets/fast-flash/fast-flash-hackernews-posts/resolve/main/posts.csv
 ```
 
-Then ask away, or reproduce the table, one half per value of `--pieces`:
+Then ask away, or reproduce the table, a part per value of `--pieces`:
 
 ```sh
 uv run quotes.py
 uv run quotes.py --task score --pieces windows
 uv run quotes.py --task score --pieces tokens
+uv run quotes.py --task score --pieces words
 ```
 
 An Apple GPU runs the same searches, once USearch is built with its Metal kernels:
