@@ -109,4 +109,19 @@ An Apple GPU runs the same searches, once USearch is built with its Metal kernel
 uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all quotes.py --device gpu
 ```
 
+## In a Browser
+
+The same search also runs inside a web page, where no quote ever leaves your machine.
+USearch and StringZilla are compiled to WebAssembly, and `quotes.js` reads the first 10,000 rows of the same `posts.csv`.
+
+You need CMake 4.3 or newer, Ninja, and [Emscripten](https://emscripten.org/docs/getting_started/downloads.html):
+
+```sh
+emcmake cmake -B build -G Ninja
+cmake --build build --target quotes
+python3 -m http.server --bind 127.0.0.1
+```
+
+Then open [localhost:8000](http://127.0.0.1:8000), and type once the comments are indexed.
+
 This folder belongs to the [Abusing Vector Search](https://ashvardanian.com/posts/abusing-vector-search/) article, built on [USearch](https://www.unum.cloud/engines/usearch).
