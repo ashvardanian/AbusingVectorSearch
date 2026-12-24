@@ -117,4 +117,29 @@ uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all fac
 
 Face embeddings are biometric data, which many laws protect, so a real use needs the consent of the people in it.
 
+## In C++
+
+The C++23 version has the same flags except `--device`, as it only runs on the CPU for now, and prints the same scores.
+ForkUnion hands out the photos to threads, each with its own copy of both models.
+That was faster than giving SFace large batches and letting OpenCV split the work.
+
+OpenCV has its own way to compare two faces, `FaceRecognizerSF::match`.
+It overwrites both embeddings with vectors of unit length, so copy them first if you need the originals.
+NumKong leaves them as they are, and compared all 6,000 official pairs faster:
+
+| Comparing 6,000 pairs    |    Time | Largest error |
+| :----------------------- | ------: | ------------: |
+| OpenCV, one by one       | 3.88 ms |         9e-08 |
+| NumKong, one by one      | 0.99 ms |         6e-16 |
+| NumKong, all in one call | 0.17 ms |         6e-16 |
+
+> Both were measured from Python outside the demo, on one thread of a busy Apple M5 Pro, with errors against `f64`.
+
+It needs OpenCV v5, which `brew install opencv` provides on a Mac:
+
+```sh
+cmake -B build && cmake --build build --target faces
+build/faces --pairs pairs.txt
+```
+
 Read more in the [article](https://ashvardanian.com/posts/abusing-vector-search/), and about the engine on the [USearch page](https://www.unum.cloud/engines/usearch).

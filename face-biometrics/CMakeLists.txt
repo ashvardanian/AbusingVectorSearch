@@ -1,0 +1,42 @@
+cmake_minimum_required(VERSION 4.3)
+project(
+    face_biometrics
+    VERSION 3.0.0
+    DESCRIPTION "Abusing Vector Search for never forgetting a face"
+    HOMEPAGE_URL "https://github.com/ashvardanian/AbusingVectorSearch"
+    LANGUAGES C CXX
+)
+
+if (NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif ()
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(USEARCH_DENSE_DTYPES "f16" CACHE STRING "The only storage type compiled into USearch")
+
+# USearch fetches the libraries it builds on, ForkUnion among them, so its submodules would repeat the download.
+include(FetchContent)
+FetchContent_Declare(
+    usearch
+    GIT_REPOSITORY https://github.com/unum-cloud/USearch
+    GIT_TAG 1f1b957281b13b7859bf2ea44f55a82ef25f9586
+    GIT_SUBMODULES ""
+    SYSTEM
+)
+FetchContent_Declare(
+    cxxopts
+    GIT_REPOSITORY https://github.com/jarro2783/cxxopts
+    GIT_TAG 44380e5a44706ab7347f400698c703eb2a196202 # 3.3.1
+    SYSTEM
+)
+FetchContent_MakeAvailable(usearch cxxopts)
+find_package(OpenCV REQUIRED COMPONENTS core imgcodecs objdetect)
+
+add_executable(faces faces.cpp)
+set_target_properties(faces PROPERTIES COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(faces PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+target_link_libraries(
+    faces PRIVATE usearch::cpp forkunion::cpp numkong::cpp smashtable::header stringzilla::cpp cxxopts::cxxopts
+                  ${OpenCV_LIBS}
+)
