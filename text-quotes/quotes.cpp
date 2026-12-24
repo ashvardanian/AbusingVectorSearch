@@ -38,12 +38,12 @@ using tape_t = us::tape_view<std::uint8_t>;
 using offsets_t = std::array<std::uint64_t, 2>;
 
 /** Characters in the shortest substrings compared, so shorter quotes cannot match anything. */
-constexpr std::size_t window_k = 5;
+constexpr std::size_t window_characters_k = 5;
 
 /** Posts a graph walk keeps in sight, many as damaged quotes have no close neighbors. */
-constexpr std::size_t candidates_k = 1024;
+constexpr std::size_t graph_expansion_k = 1024;
 
-struct found_post_t {
+struct closest_post_t {
     std::size_t row;
 
     /** Share of the quote's windows the post lacks. */
@@ -51,68 +51,68 @@ struct found_post_t {
 };
 
 /** A run of a post that is either all shared with the quote, or not at all. */
-struct piece_t {
+struct post_part_t {
     std::string text;
     bool matches;
 };
 
-[[noreturn]] void fail(char const* reason) { javascript_t::global("Error").new_(std::string(reason)).throw_(); }
+[[noreturn]] void throw_error(char const* reason) { javascript_t::global("Error").new_(std::string(reason)).throw_(); }
 
 /** Keys are big-endian, and WebAssembly is little-endian. */
-usearch_key_t key_of(std::uint64_t row) {
+usearch_key_t key_of_row(std::uint64_t row) {
     return std::bit_cast<usearch_key_t>(std::array<std::uint64_t, 2> {0, std::byteswap(row)});
 }
 
-std::size_t row_of(usearch_key_t key) {
+std::size_t row_of_key(usearch_key_t key) {
     auto const [high, low] = std::bit_cast<std::array<std::uint64_t, 2>>(key);
     return static_cast<std::size_t>(std::byteswap(low));
 }
 
 /** Views one text as a batch, whose @p offsets are zero and its size. */
-tape_t tape_of(sz::string_view_t text, offsets_t const& offsets) {
+tape_t tape_of_text(sz::string_view_t text, offsets_t const& offsets) {
     return {reinterpret_cast<std::uint8_t const*>(text.data()), offsets};
 }
 
-class posts_t {
+class post_index_t {
   public:
-    posts_t() {
+    post_index_t() {
         usearch_sequence_init_ram_t arguments {};
         arguments.metric = usearch_sequence_metric_utf8_containment_k;
         auto [index, index_status] = us::sequence_index_t::init_ram(arguments);
-        if (index_status.failed()) fail(index_status.note);
+        if (index_status.failed()) throw_error(index_status.note);
         auto [arena, arena_status] = us::arena_t::make();
-        if (arena_status.failed()) fail(arena_status.note);
+        if (arena_status.failed()) throw_error(arena_status.note);
         index_ = std::move(index);
         arena_ = std::move(arena);
     }
 
     /** Copies the @p text into the graph, to be found as @p row. */
     void insert(std::size_t row, std::string const& text) {
-        usearch_key_t const key = key_of(row);
-        us::status_t const status = index_.insert({&key, 1}, tape_of(text, {0, text.size()}),
-                                                  {.expansion_factor = candidates_k});
-        if (status.failed()) fail(status.note);
+        usearch_key_t const key = key_of_row(row);
+        us::status_t const status = index_.insert({&key, 1}, tape_of_text(text, {0, text.size()}),
+                                                  {.expansion_factor = graph_expansion_k});
+        if (status.failed()) throw_error(status.note);
     }
 
     /** Finds the @p wanted posts holding most of the @p quote. */
     javascript_t search(std::string const& quote, std::size_t wanted) {
-        auto const [found, status] = index_.search(tape_of(quote, {0, quote.size()}), wanted, arena_,
-                                                   {.expansion_factor = candidates_k});
-        if (status.failed()) fail(status.note);
+        auto const [found, status] = index_.search(tape_of_text(quote, {0, quote.size()}), wanted, arena_,
+                                                   {.expansion_factor = graph_expansion_k});
+        if (status.failed()) throw_error(status.note);
         std::span const keys {found.keys, *found.counts};
         std::span const distances {found.scores, *found.counts};
         javascript_t posts = javascript_t::array();
         for (auto const [key, distance] : std::views::zip(keys, distances))
-            posts.call<void>("push", found_post_t {row_of(key), distance});
+            posts.call<void>("push", closest_post_t {row_of_key(key), distance});
         return posts;
     }
 
-    /** Cuts the @p post into the pieces it shares with the @p quote, in any case, and the rest. */
-    javascript_t highlight(std::string const& post, std::string const& quote) {
+    /** Cuts the @p post into the parts it shares with the @p quote, in any case, and the rest. */
+    javascript_t highlight_shared_windows(std::string const& post, std::string const& quote) {
         find_windows_(post, quote);
-        javascript_t pieces = javascript_t::array();
-        auto const show = [&](piece_t const& piece) {
-            if (!piece.text.empty()) pieces.call<void>("push", piece);
+        javascript_t parts = javascript_t::array();
+        auto const show = [&](post_part_t const& part) {
+            if (!part.text.empty()) parts.call<void>("push", part);
         };
         std::size_t shown = 0, start = 0, end = 0;
         for (sz_match_t const& match : matches_) {
@@ -127,7 +127,7 @@ class posts_t {
         show({post.substr(shown, start - shown), false});
         show({post.substr(start, end - start), true});
         show({post.substr(end), false});
-        return pieces;
+        return parts;
     }
 
   private:
@@ -135,8 +135,8 @@ class posts_t {
     void find_windows_(sz::string_view_t post, sz::string_view_t quote) {
         windows_.clear();
         while (true) {
-            std::size_t const length = sz::utf8_seek(quote, window_k);
-            if (st::failed(windows_.push_back(quote.substr(0, length)))) fail("Out of memory for the quote");
+            std::size_t const length = sz::utf8_seek(quote, window_characters_k);
+            if (st::failed(windows_.push_back(quote.substr(0, length)))) throw_error("Out of memory for the quote");
             if (length == sz::string_view_t::npos) break;
             quote = quote.substr(sz::utf8_seek(quote, 1));
         }
@@ -144,12 +144,12 @@ class posts_t {
         auto [engine, status] = sz::substrings_engine_t::make(std::span<sz::string_view_t const>(windows_),
                                                               sz_uncased_k, sz_substrings_overlapping_k,
                                                               STRINGZILLA_SUBSTRINGS_HOT_STATES_AUTO, 0, 0);
-        if (sz::failed(status)) fail("StringZilla could not prepare the quote");
+        if (sz::failed(status)) throw_error("StringZilla could not prepare the quote");
         std::span<sz::string_view_t const> const posts {&post, 1};
         std::array<std::size_t, 2> offsets {};
-        if (sz::failed(engine.find(posts, {}, offsets))) fail("StringZilla could not count the matches");
-        if (st::failed(matches_.resize(offsets.back()))) fail("Out of memory for the matches");
-        if (sz::failed(engine.find(posts, matches_, offsets))) fail("StringZilla could not find the matches");
+        if (sz::failed(engine.find(posts, {}, offsets))) throw_error("StringZilla could not count the matches");
+        if (st::failed(matches_.resize(offsets.back()))) throw_error("Out of memory for the matches");
+        if (sz::failed(engine.find(posts, matches_, offsets))) throw_error("StringZilla could not find the matches");
         std::ranges::sort(matches_, {}, &sz_match_t::byte_offset);
     }
 
@@ -160,13 +160,15 @@ class posts_t {
 };
 
 EMSCRIPTEN_BINDINGS(quotes) {
-    emscripten::value_object<found_post_t>("FoundPost")
-        .field("row", &found_post_t::row)
-        .field("distance", &found_post_t::distance);
-    emscripten::value_object<piece_t>("Piece").field("text", &piece_t::text).field("matches", &piece_t::matches);
-    emscripten::class_<posts_t>("Posts")
+    emscripten::value_object<closest_post_t>("ClosestPost")
+        .field("row", &closest_post_t::row)
+        .field("distance", &closest_post_t::distance);
+    emscripten::value_object<post_part_t>("PostPart")
+        .field("text", &post_part_t::text)
+        .field("matches", &post_part_t::matches);
+    emscripten::class_<post_index_t>("PostIndex")
         .constructor()
-        .function("insert", &posts_t::insert)
-        .function("search", &posts_t::search)
-        .function("highlight", &posts_t::highlight);
+        .function("insert", &post_index_t::insert)
+        .function("search", &post_index_t::search)
+        .function("highlightSharedWindows", &post_index_t::highlight_shared_windows);
 }
