@@ -13,7 +13,7 @@ Each library does one step:
 - PyArrow keeps all posts in one contiguous buffer, whose strings USearch reads without decoding them.
 - USearch folds the case, stores the texts, and walks a graph over them, comparing windows or packed bits.
 - StringZilla finds every window of the quote in a post in one pass, and Rich colors them to show what matched.
-- Rank-BM25 scores all posts by the words of a quote, after counting the words of every post.
+- StringZilla also scores all posts by the words of a quote, without building an index of words first.
 
 Pick what to do with them:
 
@@ -36,17 +36,20 @@ Date: May 8, 2023
 
 import html
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
+from math import log1p
 from typing import Literal, NamedTuple, get_args
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import stringzilla as sz
 from numpy.typing import NDArray
-from rank_bm25 import BM25Okapi
 from rich.console import Console
 from rich.text import Text
 from tokenizers import Tokenizer
@@ -129,24 +132,34 @@ def index_tokens(texts: pa.Array, device: Device, executor: Executor) -> Search:
 
 
 def index_words(texts: pa.Array, device: Device, executor: Executor) -> Search:
-    """Count the posts that hold each word, as BM25 weighs the words of a quote by how rare they are."""
+    """Count how often each word is used, as BM25 weighs the words of a quote by how rare they are."""
     if device == "gpu":
         raise SystemExit("Words are only scored on the CPU, so drop --device gpu")
 
-    # Rank-BM25 does all the work, so the threads of USearch may sleep
-    executor.drain()
-    engine = BM25Okapi([text.casefold().split() for text in texts.to_pylist()])
+    def fold(texts: pa.Array) -> sz.Strings:
+        # Arrow puts a space before every word, and StringZilla borrows the result
+        spaced = pc.replace_substring_regex(texts, pattern=r"^|\s+", replacement=" ")  # pyright: ignore
+        return sz.Strings(spaced).normalize("NFKC_Casefold")
 
-    def rank(quote: str, wanted: int) -> Found:
-        words = list(set(quote.casefold().split()))
-        scores = engine.get_scores(words)
+    # StringZilla does all the work, so the threads of USearch may sleep
+    executor.drain()
+    folded = fold(texts)
+    average_length = folded.tape_nbytes / len(folded)
+    uses = Counter(word for text in folded for word in text.rsplit_iter(" ", keepseparator=True, skip_empty=True))
+
+    def rank(quote: sz.String, wanted: int) -> Found:
+        # Each word keeps the space before it, so "age" doesn't match inside "page"
+        words = quote.rsplit(" ", keepseparator=True, skip_empty=True)
+        weights = np.array([log1p(len(folded) / (1 + uses[word])) for word in words], dtype=np.float32)
+        scores = np.empty(len(folded), dtype=np.float32)
+        sz.SubstringsEngine(words).bm25_scores(folded, weights, scores, average_document_length=average_length)
         closest = np.argsort(-scores)[:wanted]
-        # No words in common leave no score to divide by
-        best = (engine.k1 + 1) * sum(engine.idf.get(word, 0) for word in words) or 1
-        return Found(closest, 1 - scores[closest] / best)
+        # A short post can score above the sum of the weights, but nothing beats a full match
+        return Found(closest, 1 - np.minimum(scores[closest] / weights.sum(), 1))
 
     def find(quotes: pa.Array, wanted: int, _traversal: Traversal) -> Found:
-        rows, distances = zip(*(rank(quote, wanted) for quote in quotes.to_pylist()), strict=True)
+        with ThreadPoolExecutor() as pool:
+            rows, distances = zip(*pool.map(partial(rank, wanted=wanted), fold(quotes)), strict=True)
         return Found(np.stack(rows), np.stack(distances))
 
     return Search(find, (Traversal.SCAN,))

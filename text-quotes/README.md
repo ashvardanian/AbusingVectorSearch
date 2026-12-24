@@ -46,12 +46,18 @@ The Jaccard distance then divides the bits two texts don't share by all the bits
 
 The third way, `--pieces words`, ranks comments the way search servers do, by a formula called BM25.
 Sharing a rare word with a comment counts for much more than sharing "the", and long comments need to share more.
-[`rank_bm25`](https://github.com/dorianbrown/rank_bm25) counts the words of every comment first, and keeps those counts in Python dictionaries:
+Packages like `rank_bm25` count the words of every comment first, and keep those counts in Python dictionaries.
+StringZilla v6 instead reads all the raw text once per query, looking for all of its words in the same pass:
 
 ```python
-engine = BM25Okapi([text.casefold().split() for text in texts])
-scores = engine.get_scores(quote.casefold().split())
+words = quote.rsplit(" ", keepseparator=True, skip_empty=True)
+engine = sz.SubstringsEngine(words)
+engine.bm25_scores(folded, weights, scores, average_document_length=average_length)
 ```
+
+`rsplit` copies the words into one `sz.Strings`, which the engine takes as it is, so none of them becomes a Python string.
+To weigh the words, all uses in the comments are counted once through `rsplit_iter`, which yields views and copies no text.
+Each word keeps the space in front of it, which makes it match only where another one starts, so "paged" doesn't match "unpaged", but still matches "pagedown".
 
 ## Results
 
@@ -64,10 +70,10 @@ Words have no graph to walk:
 | Damage                       | Windows, Walk | On Metal | Windows, Scan | Tokens, Walk | Tokens, Scan | Words, Walk | Words, Scan |
 | :--------------------------- | ------------: | -------: | ------------: | -----------: | -----------: | ----------: | ----------: |
 | 30% of the words replaced    |         99.1% |    98.9% |         99.8% |        87.3% |        99.7% |           … |      100.0% |
-| 60% of the words replaced    |         59.0% |    59.1% |         64.8% |        59.5% |        72.9% |           … |       99.9% |
-| Half of the words misspelled |        100.0% |    99.9% |        100.0% |       100.0% |       100.0% |           … |      100.0% |
-| Only 6 words quoted          |         96.2% |    95.9% |        100.0% |        26.3% |        26.6% |           … |       98.0% |
-| All words misspelled         |         99.1% |    98.7% |         99.9% |        89.3% |        89.7% |           … |       79.0% |
+| 60% of the words replaced    |         59.0% |    59.1% |         64.8% |        59.5% |        72.9% |           … |       99.5% |
+| Half of the words misspelled |        100.0% |    99.9% |        100.0% |       100.0% |       100.0% |           … |       99.9% |
+| Only 6 words quoted          |         96.2% |    95.9% |        100.0% |        26.3% |        26.6% |           … |       97.5% |
+| All words misspelled         |         99.1% |    98.7% |         99.9% |        89.3% |        89.7% |           … |       69.9% |
 
 > 1,000 quotes per row among 87,523 comments, with 1,024 candidates per walk and 2,048 token bits per comment.
 
@@ -90,11 +96,12 @@ Comparing text costs more than comparing bits, and a graph doesn't always pay of
 | Windows, walk | Metal         |         2.5 ms |
 | Tokens, walk  | 4 CPU threads |         1.2 ms |
 | Tokens, scan  | 4 CPU threads |         0.2 ms |
-| Words, scan   | 1 CPU thread  |         442 ms |
+| Words, scan   | 4 CPU threads |          17 ms |
 
 > Rough timings from batches of queries on a busy Apple M5 Pro.
 
-Words need no graph, so the first search starts about two seconds after loading the comments.
+Words need no graph, only a count of their uses, which takes about a second.
+On one thread, StringZilla ranks the same comments about 5 times faster than `rank_bm25`, and more threads rank more quotes at once.
 
 A full scan over the token bits is both faster and more accurate than walking their graph.
 Metal makes comparing windows much faster, and finds the original about as often as the CPU.

@@ -10,7 +10,6 @@ dependencies = [
   "numpy>=2,<3",
   "pandas>=3,<4",
   "pyarrow>=27,<28",
-  "rank-bm25>=0.2.2,<1",
   "rich>=15,<16",
   "stringzilla>=6.0.0rc1,<7",
   "tokenizers>=0.23,<1",
@@ -27,7 +26,7 @@ stringzilla = { git = "https://github.com/ashvardanian/StringZilla", rev = "b5bc
 usearch = { git = "https://github.com/unum-cloud/USearch", rev = "1f1b957281b13b7859bf2ea44f55a82ef25f9586" }
 
 [tool.uv.extra-build-variables]
-stringzilla = { STRINGZILLA_FAMILIES = "compare;find;utf8_norm;strings;substrings" }
+stringzilla = { STRINGZILLA_FAMILIES = "compare;find;hash;utf8_norm;strings;substrings" }
 usearch = { USEARCH_DENSE_DTYPES = "u1x8", USEARCH_SEQUENCE_METRICS = "utf8-containment" }
 
 [tool.pyright]
