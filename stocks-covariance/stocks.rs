@@ -220,7 +220,8 @@ fn read_dates_and_closes(text: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 /// Parses closing prices from the last day back, leaving zeros once a day is not in the calendar.
 fn fill_closes_on_calendar(text: &[u8], calendar: &[&[u8]], row: &mut [f32]) -> AnyResult<()> {
     let days = read_dates_and_closes(text).zip(calendar).take_while(|((day, _), date)| day == *date);
-    for (price, ((_, close), _)) in row.iter_mut().rev().zip(days) {
+    let closes = days.map(|((_, close), _)| close);
+    for (price, close) in row.iter_mut().rev().zip(closes) {
         *price = str::from_utf8(close)?.parse()?;
     }
     Ok(())
@@ -424,13 +425,11 @@ fn find_neighbors_with_usearch<Value: us::Element>(
 /// Keeps the columns of the highest products, except for one, in descending order.
 fn select_highest_products<Product: PartialOrd + Copy>(products: &[Product], excluded: usize, closest: &mut [usize]) {
     let mut found = 0;
-    for (begin, block) in (0..products.len()).step_by(64).zip(products.chunks(64)) {
+    for (begin, block) in (0..).step_by(64).zip(products.chunks(64)) {
+        let exceeds = |lowest: Product| block.iter().fold(false, |any, product| any | (*product > lowest));
         // Skipping whole blocks spares a branch per product, as few of them make it
-        if found == closest.len() {
-            let lowest = products[closest[found - 1]];
-            if !block.iter().fold(false, |any, product| any | (*product > lowest)) {
-                continue;
-            }
+        if found == closest.len() && !exceeds(products[closest[found - 1]]) {
+            continue;
         }
         for (column, product) in (begin..).zip(block) {
             let is_full = found == closest.len();
@@ -464,12 +463,10 @@ where
     Value::Accumulator: PartialOrd + Copy,
 {
     let count = queries.shape()[0];
-    let mut neighbors = neighbors.iter_mut().enumerate();
-    for begin in (0..count).step_by(QUERIES_PER_BLOCK) {
-        let end = count.min(begin + QUERIES_PER_BLOCK);
-        products.resize(&[end - begin, count])?;
-        queries.view().slice((begin..end, ..))?.dots_packed_into(packed, products)?;
-        for (products, (row, closest)) in products.axis_views(0)?.zip(&mut neighbors) {
+    for (begin, block) in (0..).step_by(QUERIES_PER_BLOCK).zip(neighbors.chunks_mut(QUERIES_PER_BLOCK)) {
+        products.resize(&[block.len(), count])?;
+        queries.view().slice((begin..begin + block.len(), ..))?.dots_packed_into(packed, products)?;
+        for ((row, closest), products) in (begin..).zip(block).zip(products.axis_views(0)?) {
             select_highest_products(products.as_contiguous_slice().ok_or(NOT_CONTIGUOUS)?, row, closest);
         }
     }
@@ -674,16 +671,13 @@ fn print_portfolio_diversity(held: &[usize], history: &PriceHistory) -> AnyResul
     Ok(())
 }
 
-/// Finds the most correlated other holding.
-fn find_closest_holding(row: usize, held: &[usize], ranks: &[[i8; WINDOW_DAYS]]) -> AnyResult<usize> {
-    let (mut twin, mut highest) = (row, f64::NEG_INFINITY);
-    for other in held.iter().filter(|other| **other != row) {
+/// Finds the most correlated other holding, and how correlated it is.
+fn find_closest_holding(row: usize, held: &[usize], ranks: &[[i8; WINDOW_DAYS]]) -> Result<(usize, f64), nk::Error> {
+    let mut others = held.iter().filter(|other| **other != row);
+    others.try_fold((row, f64::NEG_INFINITY), |(twin, highest), other| {
         let correlation = measure_rank_correlation(&ranks[row], &ranks[*other])?;
-        if correlation > highest {
-            (twin, highest) = (*other, correlation);
-        }
-    }
-    Ok(twin)
+        Ok(if correlation > highest { (*other, correlation) } else { (twin, highest) })
+    })
 }
 
 /// Prints the closest other holding and the closest outside stocks for every holding.
@@ -704,8 +698,7 @@ fn print_closest_stocks(
         let predicate = Some(us::Predicate::each(&is_outside));
         let config = us::DenseSearchConfig { predicate, traversal, ..OUTSIDERS_PER_HOLDING.into() };
         let outsiders = index.search(&us::rows(ranked, WINDOW_DAYS)?, config, &mut arena)?.query(0)?;
-        let twin = find_closest_holding(*row, held, ranks)?;
-        let correlation = measure_rank_correlation(ranked, &ranks[twin])?;
+        let (twin, correlation) = find_closest_holding(*row, held, ranks)?;
         let twin = &companies[twin].ticker;
         print!("{:<10}{twin} {correlation:<width$.2}", companies[*row].ticker, width = 17 - twin.len().min(17));
         for (place, key) in outsiders.keys.iter().enumerate() {

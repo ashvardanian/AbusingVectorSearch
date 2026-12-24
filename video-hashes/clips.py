@@ -30,7 +30,7 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from functools import partial
-from itertools import chain, pairwise
+from itertools import accumulate, chain, pairwise
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
@@ -198,15 +198,19 @@ def write_clip(path: Path, start: float, damages: dict[Path, str]) -> None:
             encoded = file.add_stream("libx264", rate=stream.average_rate, options={"crf": "35"})
             encoded.cctx.thread_count = 1
             outputs.append((open_filter_graph(stream, f"{filters},{even}"), file, encoded))
-        for frame in chain(decode_frames(video, start, CLIP_SECONDS), [None]):
-            for graph, file, encoded in outputs:
-                for picture in filter_frame(graph, frame):
-                    if not encoded.cctx.is_open:
-                        encoded.cctx.width, encoded.cctx.height = picture.width, picture.height
-                        encoded.cctx.time_base = picture.time_base
-                    # Otherwise the encoder repeats the key frames of the source
-                    picture.pict_type = PictureType.NONE
-                    file.mux(encoded.encode(picture))
+        pictures = (
+            (picture, file, encoded)
+            for frame in chain(decode_frames(video, start, CLIP_SECONDS), [None])
+            for graph, file, encoded in outputs
+            for picture in filter_frame(graph, frame)
+        )
+        for picture, file, encoded in pictures:
+            if not encoded.cctx.is_open:
+                encoded.cctx.width, encoded.cctx.height = picture.width, picture.height
+                encoded.cctx.time_base = picture.time_base
+            # Otherwise the encoder repeats the key frames of the source
+            picture.pict_type = PictureType.NONE
+            file.mux(encoded.encode(picture))
         for _, file, encoded in outputs:
             file.mux(encoded.encode())
 
@@ -230,6 +234,12 @@ def open_picture_index(device: Device) -> tuple[Executor, On[DenseIndex]]:
     return executor, DenseIndex.init_vram(SIGNS_PER_PICTURE, DenseMetric.INNER, Scalar.I8, devices=[0]).on(executor)
 
 
+def judge_ranking(ranked: Sequence[tuple[int, float]]) -> ClipMatch:
+    """Name the best video, and trust it if its score leads far enough over the runner-up."""
+    (video, first), (_, second) = [*ranked, (0, 0), (0, 0)][:2]
+    return ClipMatch(video, first > MIN_SCORE_LEAD * second)
+
+
 def match_clips_by_maxsim(index: On[DenseIndex], clips: Sequence[PictureSigns]) -> list[ClipMatch]:
     """Sum the similarities of all frames of a clip to their nearest pictures in the same video."""
     max_frames = max(1, *(len(clip) for clip in clips))
@@ -238,27 +248,16 @@ def match_clips_by_maxsim(index: On[DenseIndex], clips: Sequence[PictureSigns]) 
     for query, clip in zip(queries, clips, strict=True):
         query[: len(clip)] = clip
     matches = index.maxsim(queries.reshape(-1, SIGNS_PER_PICTURE), max_frames, 2, expansion_factor=GRAPH_EXPANSION)
-    videos = keys_to_integers(matches.keys).tolist()
-    scores = np.asarray(matches.scores).tolist()
-    clip_matches = []
-    for start, end in pairwise(np.asarray(matches.offsets).tolist()):
-        first, second = [*scores[start:end], 0, 0][:2]
-        clip_matches.append(ClipMatch(videos[start], first > MIN_SCORE_LEAD * second))
-    return clip_matches
+    ranked = list(zip(keys_to_integers(matches.keys).tolist(), np.asarray(matches.scores).tolist(), strict=True))
+    return [judge_ranking(ranked[start:end]) for start, end in pairwise(np.asarray(matches.offsets).tolist())]
 
 
 def match_clips_by_votes(index: On[DenseIndex], clips: Sequence[PictureSigns]) -> list[ClipMatch]:
     """Let each frame of a clip vote for the video of its nearest indexed picture."""
     matches = index.search(np.concatenate(clips), 1, expansion_factor=GRAPH_EXPANSION)
     videos = keys_to_integers(matches.keys).ravel().tolist()
-    clip_matches = []
-    start = 0
-    for clip in clips:
-        ranked = Counter(videos[start : start + len(clip)]).most_common(2)
-        (video, first), (_, second) = [*ranked, (0, 0), (0, 0)][:2]
-        clip_matches.append(ClipMatch(video, first > MIN_SCORE_LEAD * second))
-        start += len(clip)
-    return clip_matches
+    offsets = accumulate(map(len, clips), initial=0)
+    return [judge_ranking(Counter(videos[start:end]).most_common(2)) for start, end in pairwise(offsets)]
 
 
 CLIP_MATCHERS = {"maxsim": match_clips_by_maxsim, "votes": match_clips_by_votes}

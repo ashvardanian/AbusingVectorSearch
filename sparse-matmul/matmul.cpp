@@ -180,11 +180,12 @@ void read_narrowed(file_t const& file, std::span<value_type_> values, narrow_typ
     if (matrix.offsets.front() != 0 || matrix.offsets.back() != entries_count ||
         !std::ranges::is_sorted(matrix.offsets))
         throw std::runtime_error("The matrix has invalid row offsets");
-    for (std::size_t const row : std::views::iota(0uz, matrix.rows_count())) {
+    auto const has_disorder = [&](std::size_t row) noexcept {
         std::span<nk::u16_t const> const columns = matrix.row(row).columns;
-        if (std::ranges::adjacent_find(columns, std::greater_equal {}) != columns.end())
-            throw std::runtime_error("The matrix has unsorted or repeated columns in a row");
-    }
+        return std::ranges::adjacent_find(columns, std::greater_equal {}) != columns.end();
+    };
+    if (std::ranges::any_of(std::views::iota(0uz, matrix.rows_count()), has_disorder))
+        throw std::runtime_error("The matrix has unsorted or repeated columns in a row");
     return matrix;
 }
 
@@ -399,10 +400,12 @@ void walk_graph_for_row(sparse_index_t& index, sparse_row_t row, std::size_t exp
     worker.note(status);
     if (us::util::failed(status)) return;
     worker.report.distances += found.telemetry.computed_distances;
-    for (sparse_index_t::scored_node_t const result :
-         worker.context.results | std::views::take((std::min)(found.count, largest_entries_per_row_k)))
-        worker.report.matches += std::size_t {
-            std::ranges::contains(top_rows, nk::u32_t {index.key_of(result.node_id).value})};
+    auto const is_among_largest = [&](sparse_index_t::scored_node_t const result) noexcept {
+        return std::ranges::contains(top_rows, nk::u32_t {index.key_of(result.node_id).value});
+    };
+    worker.report.matches += static_cast<std::size_t>(std::ranges::count_if(
+        worker.context.results | std::views::take((std::min)(found.count, largest_entries_per_row_k)),
+        is_among_largest));
 }
 
 [[nodiscard]] product_report_t multiply_through_graph(sparse_matrix_t const& a, sparse_index_t& index,

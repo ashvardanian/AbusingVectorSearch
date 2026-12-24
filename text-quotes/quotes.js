@@ -20,7 +20,7 @@ const ROWS_TO_READ = 10_000;
 const POSTS_PER_UPDATE = 100;
 
 /** A field of the table with the separator after it, quoted if it holds commas or new lines. */
-const CSV_FIELD_PATTERN = /(?:"([^"]*(?:""[^"]*)*)"|([^",\r\n]*))(,|\r?\n)/y;
+const CSV_FIELD_PATTERN = /(?:"([^"]*(?:""[^"]*)*)"|([^",\r\n]*))(,|\r?\n)/gy;
 
 const quoteInput = document.querySelector("input");
 const statusOutput = document.querySelector("output");
@@ -30,13 +30,12 @@ const postList = document.querySelector("ol");
 function takeCsvRows(csv, rows) {
   let end = 0;
   let row = [];
-  CSV_FIELD_PATTERN.lastIndex = 0;
-  for (let field; (field = CSV_FIELD_PATTERN.exec(csv));) {
+  for (const field of csv.matchAll(CSV_FIELD_PATTERN)) {
     row.push(field[1]?.replaceAll('""', '"') ?? field[2]);
     if (field[3] === ",") continue;
     rows.push(row);
     row = [];
-    end = CSV_FIELD_PATTERN.lastIndex;
+    end = field.index + field[0].length;
   }
   return csv.slice(end);
 }

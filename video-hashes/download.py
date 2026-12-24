@@ -14,6 +14,7 @@ import json
 import time
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -67,9 +68,11 @@ def list_videos() -> Iterator[dict[str, Any]]:
         answer = json.loads(fetch(f"{API}?{urlencode(parameters | continuation)}"))
         for page in answer.get("query", {}).get("pages", []):
             info = page.get("videoinfo", [{}])[0]
-            copies = [copy for copy in info.get("derivatives", []) if copy.get("transcodekey") == "240p.vp9.webm"]
-            if copies and int(info["duration"]) in SECONDS:
-                yield {"page": page["pageid"], "source": copies[0]["src"], **info}
+            copies = (copy for copy in info.get("derivatives", []) if copy.get("transcodekey") == "240p.vp9.webm")
+            copy = next(copies, None)
+            if copy is None or int(info["duration"]) not in SECONDS:
+                continue
+            yield {"page": page["pageid"], "source": copy["src"], **info}
         if "continue" not in answer:
             return
         continuation = answer["continue"]
@@ -81,7 +84,7 @@ def main(directory: Path, count: int) -> None:
     with (directory / "videos.csv").open("w", newline="") as file:
         table = csv.writer(file)
         table.writerow(["file", "seconds", "license", "author", "page"])
-        for number, video in zip(range(1, count + 1), list_videos(), strict=False):
+        for number, video in enumerate(islice(list_videos(), count), start=1):
             path = directory / f"{video['page']}.webm"
             if not path.exists():
                 path.write_bytes(fetch(video["source"]))

@@ -75,19 +75,20 @@
 #include <cstdio>  // `stderr`
 #include <cstdlib> // `std::abs`, `EXIT_SUCCESS`, `EXIT_FAILURE`
 
-#include <algorithm>   // `std::min`, `std::max`, `std::ranges::rotate`, `std::ranges::find_if`
-#include <array>       // `std::array`
-#include <bit>         // `std::countr_zero`, `std::rotl`, `std::byteswap`
-#include <chrono>      // `std::chrono::steady_clock`
-#include <exception>   // `std::exception`
-#include <filesystem>  // `std::filesystem::path`
-#include <format>      // `std::format`
-#include <print>       // `std::print`, `std::println`
-#include <random>      // `std::mt19937`, `std::uniform_int_distribution`
-#include <ranges>      // `std::views::zip`, `std::views::iota`
-#include <span>        // `std::span`
-#include <stdexcept>   // `std::invalid_argument`, `std::runtime_error`
-#include <string>      // `std::string`
+#include <algorithm>  // `std::min`, `std::max`, `std::ranges::rotate`, `std::ranges::find_if`, `std::ranges::fold_left`
+#include <array>      // `std::array`
+#include <bit>        // `std::countr_zero`, `std::rotl`, `std::byteswap`
+#include <chrono>     // `std::chrono::steady_clock`
+#include <exception>  // `std::exception`
+#include <filesystem> // `std::filesystem::path`
+#include <format>     // `std::format`
+#include <functional> // `std::bit_or`
+#include <print>      // `std::print`, `std::println`
+#include <random>     // `std::mt19937`, `std::uniform_int_distribution`
+#include <ranges>     // `std::views::zip`, `std::views::iota`
+#include <span>       // `std::span`
+#include <stdexcept>  // `std::invalid_argument`, `std::runtime_error`
+#include <string>     // `std::string`
 #include <string_view> // `std::string_view`
 #include <utility>     // `std::move`, `std::to_underlying`, `std::unreachable`
 
@@ -298,8 +299,7 @@ int capture_gain(std::size_t victim, attackers_t attackers, attackers_t const& d
 
 /** Finds the state of every square by the pieces that reach it, and the squares near the kings. */
 board_t judge(bitboards_t const& pieces) noexcept {
-    u64_t free = ~u64_t {0};
-    for (u64_t const squares : pieces) free &= ~squares;
+    u64_t const free = ~std::ranges::fold_left(pieces, u64_t {0}, std::bit_or {});
 
     board_t board;
     std::array<std::array<attackers_t, 2>, 64> attackers {};
@@ -409,9 +409,8 @@ st::vector<puzzle_t> load_puzzles(sz::string_view_t text, std::size_t count, std
     st::vector<puzzle_t> puzzles;
     require(puzzles.reserve(count + queries), "allocate the puzzles");
     std::array<sz::string_view_t, 64> known {};
-    for (sz::string_view_t const line : sz::split(text, "\n")) {
-        // The first line names the columns
-        if (line.data() == text.data()) continue;
+    // The first line names the columns
+    for (sz::string_view_t const line : sz::split(sz::partition(text, "\n").after, "\n")) {
         if (puzzles.size() == count + queries || line.empty()) break;
         columns_t const columns = columns_of(line);
         if (sz::partition(columns.moves, " ").before.size() < 4)

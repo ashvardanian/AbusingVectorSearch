@@ -303,25 +303,27 @@ def rank_puzzles_by_overlap(
     name = metric.value.replace("-", " ")
     print(f"{name}: linked all puzzles in {perf_counter() - start:.1f} s")
 
-    rankings = []
-    farthest = np.empty(0)
-    for search, traversal in (("exact scan", Traversal.SCAN), ("graph walk", Traversal.WALK)):
+    def search_other_games(traversal: Traversal) -> tuple[NDArray[np.intp], NDArray[np.float32], float]:
         start = perf_counter()
         matches = index.on(executor).search(
             wanted, expansion, dtype=Scalar.U1X8, expansion_factor=expansion, traversal=traversal
         )
         seconds = perf_counter() - start
         if np.asarray(matches.counts).min() < expansion:
-            raise SystemExit(f"The {search} found too few puzzles")
+            raise SystemExit(f"The {traversal.name.lower()} found too few puzzles")
         rows = keys_to_integers(matches.keys).astype(np.intp)
         places = places_from_other_games(puzzles, queries, rows)
         distances = np.take_along_axis(np.asarray(matches.distances), places, axis=1)
-        if traversal == Traversal.SCAN:
-            farthest = distances[:, -1:]
-        # Many puzzles are equally far, so any one as close as the last exact neighbor counts
-        recall = float((distances <= farthest).mean())
-        rankings.append(Ranking(f"{name}, {search}", np.take_along_axis(rows, places, axis=1), recall, seconds))
-    return rankings
+        return np.take_along_axis(rows, places, axis=1), distances, seconds
+
+    exact, exact_distances, scan_seconds = search_other_games(Traversal.SCAN)
+    walked, walked_distances, walk_seconds = search_other_games(Traversal.WALK)
+    # Many puzzles are equally far, so any one as close as the last exact neighbor counts
+    recall = float((walked_distances <= exact_distances[:, -1:]).mean())
+    return [
+        Ranking(f"{name}, exact scan", exact, 1.0, scan_seconds),
+        Ranking(f"{name}, graph walk", walked, recall, walk_seconds),
+    ]
 
 
 def rank_puzzles_randomly(puzzles: Puzzles, queries: Puzzles) -> Ranking:

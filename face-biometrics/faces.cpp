@@ -206,7 +206,7 @@ template <typename value_type_>
 template <std::size_t rank_>
 [[nodiscard]] Ort::Value onnx_value_of(nk::tensor_span<nk::f32_t, rank_> tensor) noexcept(false) {
     std::array<std::int64_t, rank_> shape;
-    for (auto const [axis, extent] : nk::enumerate(shape)) shape[axis] = static_cast<std::int64_t>(tensor.extent(axis));
+    for (auto const [axis, extent] : nk::enumerate(shape)) extent = static_cast<std::int64_t>(tensor.extent(axis));
     return Ort::Value::CreateTensor<float>(Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault),
                                            &tensor.data()->raw_, tensor.numel(), shape.data(), shape.size());
 }
@@ -388,7 +388,7 @@ void normalize_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector)
     std::array<std::complex<float>, landmarks_per_face_k> points;
     for (auto const [point, place] : nk::enumerate(points)) {
         float const* coordinates = face.ptr<float>() + 4 + point * 2; // after the box
-        points[point] = {coordinates[0], coordinates[1]};
+        place = {coordinates[0], coordinates[1]};
     }
 
     std::complex<float> const center = std::ranges::fold_left(points, std::complex<float> {}, std::plus {}) /
@@ -599,15 +599,16 @@ void compare_photo_pairs(photo_album_t const& album, std::span<photo_pair_t> pai
 /** Prints the accuracy of the official test, choosing each fold's threshold on the other ones. */
 void score_verification(std::span<photo_pair_t const> pairs) noexcept(false) {
     std::size_t const fold_size = pairs.size() / verification_folds_k;
-    std::size_t told_apart = 0;
-    for (std::size_t fold = 0; fold != verification_folds_k; ++fold) {
+    auto const count_in_fold = [&](std::size_t fold) noexcept {
         std::span<photo_pair_t const> const held_out = pairs.subspan(fold * fold_size, fold_size);
         auto told_apart_elsewhere = [&](double threshold) noexcept {
             return count_pairs_told_apart(pairs, threshold) - count_pairs_told_apart(held_out, threshold);
         };
         auto thresholds = std::views::iota(0, 1000) | std::views::transform([](int step) { return 1 - step / 1000.0; });
-        told_apart += count_pairs_told_apart(held_out, (std::ranges::max)(thresholds, {}, told_apart_elsewhere));
-    }
+        return count_pairs_told_apart(held_out, (std::ranges::max)(thresholds, {}, told_apart_elsewhere));
+    };
+    std::size_t const told_apart = std::ranges::fold_left(
+        std::views::iota(0uz, verification_folds_k) | std::views::transform(count_in_fold), 0uz, std::plus {});
     print_share("Official pairs told apart", told_apart, pairs.size());
 }
 

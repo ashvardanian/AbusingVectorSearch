@@ -162,9 +162,10 @@ class WordBitsGraphWalk:
     def closest(self, encoded: NDArray[np.uint8]) -> tuple[int, float]:
         """Walk the graph towards the line."""
         (matches,) = self.index.search(encoded, 1, dtype=Scalar.U1X8)
-        for group, distance in matches:
-            return int(group), distance
-        return 0, 1.0
+        if not matches:
+            return 0, 1.0
+        group, distance = matches[0]
+        return int(group), distance
 
     def insert(self, encoded: NDArray[np.uint8], group: int) -> None:
         """Link the line to its neighbors."""
@@ -186,10 +187,11 @@ class ByteWindowsGraphWalk:
         """Walk the graph towards the line."""
         # USearch reads StringZilla's texts in place, but its type hints don't list them
         (matches,) = self.index.search(encoded, 1)  # pyright: ignore[reportArgumentType]
-        for group, distance in matches:
-            # Later bits only break ties, and aren't zero for a repeated text with repeated windows
-            return int(group), int(distance * 2**15) / 2**15
-        return 0, 1.0
+        if not matches:
+            return 0, 1.0
+        group, distance = matches[0]
+        # Later bits only break ties, and aren't zero for a repeated text with repeated windows
+        return int(group), int(distance * 2**15) / 2**15
 
     def insert(self, encoded: sz.Strings, group: int) -> None:
         """Link the line to its neighbors."""
@@ -394,16 +396,12 @@ def grouping_accuracy(templates: Sequence[str], groups: NDArray[Any]) -> float:
 
 def count_new_line_alarms(result: GroupingResult, templates: Sequence[str], groups: NDArray[Any]) -> None:
     """Compare the lines reported as new to the first lines of the templates."""
-    sizes, seen, opened = Counter(templates), set(), set()
-    for template, group in zip(templates, groups, strict=True):
-        is_new = group not in opened
-        if template in seen:
-            result.false_alarms += is_new
-        elif sizes[template] <= MAX_LINES_PER_RARE_TEMPLATE:
-            result.rare_total += 1
-            result.rare_found += is_new
-        seen.add(template)
-        opened.add(group)
+    _, template_starts, sizes = np.unique(np.array(templates), return_index=True, return_counts=True)
+    _, group_starts = np.unique(groups, return_index=True)
+    rare_starts = template_starts[sizes <= MAX_LINES_PER_RARE_TEMPLATE]
+    result.rare_total += len(rare_starts)
+    result.rare_found += len(np.intersect1d(rare_starts, group_starts, assume_unique=True))
+    result.false_alarms += len(np.setdiff1d(group_starts, template_starts, assume_unique=True))
 
 
 def group_equal_lines(mask: LineMask, text: str) -> NDArray[np.uint64]:

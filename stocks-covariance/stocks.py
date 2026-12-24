@@ -282,8 +282,8 @@ def same_industry_share(neighbors: NDArray[np.intp], industries: NDArray[np.intp
 def average_rank_correlation(leaders: nk.Tensor, followers: nk.Tensor, neighbors: NDArray[np.intp]) -> float:
     """Average the rank correlation of every leader with the followers matched to it."""
     distances = np.empty((NEIGHBORS_PER_QUERY, len(leaders)), dtype=np.float64)
-    for place, matched in enumerate(neighbors.T):
-        nk.angular(leaders, np.take(followers, matched, axis=0), out=distances[place])
+    for matched, row in zip(neighbors.T, distances, strict=True):
+        nk.angular(leaders, np.take(followers, matched, axis=0), out=row)
     return 1 - float(np.mean(distances))
 
 
