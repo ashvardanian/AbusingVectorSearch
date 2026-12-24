@@ -105,4 +105,105 @@ uv run chess.py --metric attacks --count 200000
 
 The puzzles are in the public domain, released by Lichess under [Creative Commons CC0](https://creativecommons.org/publicdomain/zero/1.0/).
 
+## In C++
+
+What makes two chess positions alike?
+In Python you pick the closest answer from a list, and all 768 bits count the same:
+
+```python
+index = DenseIndex.init_ram(dimensions=768, metric=DenseMetric.JACCARD, quantization=Scalar.U1X8, connectivity=32)
+```
+
+In C++ you write the answer.
+USearch compiles any type of yours into its graph, and asks your metric which boards to link and where to walk:
+
+```cpp
+us::basic::ram_index<board_t, u32_t, u32_t, f32_t> index;
+index.insert(boards, keys, metric, {}, context, {connectivity_k}, {expansion_k});
+index.search(board, {candidates_k}, metric, context);
+```
+
+Our C++23 metric compares two boards square by square.
+A square scores points for what is the same on both, and the distance is the share of all points that the boards don't have in common.
+Stronger pieces score more, and those about to be captured score the most:
+
+| Same piece on a square | In different states | Both alone | Both defended | Both attacked | Both hanging |
+| :--------------------- | ------------------: | ---------: | ------------: | ------------: | -----------: |
+| Pawn                   |                  16 |         28 |            22 |            44 |           96 |
+| Knight or bishop       |                  28 |         40 |            34 |            68 |          132 |
+| Rook                   |                  36 |         48 |            42 |            84 |          156 |
+| Queen                  |                  48 |         60 |            54 |           108 |          192 |
+| King                   |                  32 |         44 |            38 |             … |          144 |
+| Other piece            |                   0 |         12 |             6 |            12 |           48 |
+
+> The other piece is of the same side, and a king in check counts as hanging.
+
+- __Alone__: no piece of either side reaches it.
+- __Defended__: only its own side reaches it.
+- __Attacked__: the opponent reaches it, but wins nothing by capturing it.
+- __Hanging__: capturing it wins material, even if both sides then [recapture](https://www.chessprogramming.org/Static_Exchange_Evaluation), cheapest piece first.
+
+An empty square scores 12 if both sides reach it on both boards, and 6 if only the same side does.
+Squares within two steps of the same king on both boards count twice.
+We call this metric __capture threats__.
+
+With the piece in one half of a byte and its state in the other, one XOR tells which column applies, and the highest score wins:
+
+```cpp
+int const differ = ours ^ theirs;
+int const points = std::max({differ ? 0 : both, differ & 15 ? 0 : piece, differ >> 4 ? 0 : state});
+```
+
+With another table, the same code gives 1 point for the same piece on the same square.
+That __piece overlap__ is the first metric of the Python version.
+
+Chessboards are a discrete surface without gradients, where one move can change everything.
+A search moves to whichever neighbor is closer to the query, so the metric has to bring a slope of its own, with many small differences and few ties:
+
+| Seen from a query             | Piece overlap | Capture threats |
+| :---------------------------- | ------------: | --------------: |
+| Distances to 100,000 boards   |           193 |          56,230 |
+| 10th nearest ties with 11th   |         61.6% |            0.6% |
+| Median after 1 random move    |          0.11 |            0.24 |
+| Median after 4 random moves   |          0.33 |            0.57 |
+| Median after 8 random moves   |          0.50 |            0.71 |
+| Median of all boards          |          0.91 |            0.94 |
+
+> Moves of both sides count, and the same side stays up the board.
+
+On the same 1,000,000 puzzles and 2,000 queries as above, walking the graph:
+
+| Neighbors picked by | Shared tactic | Error | Recall@10 | Graph search | Exact scan |
+| :------------------ | ------------: | ----: | --------: | -----------: | ---------: |
+| Random pairs        |          8.1% |  0.2% |         … |            … |          … |
+| Piece overlap       |         26.0% |  0.6% |     99.4% |       0.37 s |     3.64 s |
+| Capture threats     |         33.8% |  0.7% |     98.9% |       0.52 s |     5.57 s |
+
+> Single runs on 4 threads of a busy Apple M5 Pro, where linking the graph took about 2 minutes per metric.
+
+Compared query by query, capture threats gains 7.8 points, with an error of 0.5.
+The points were picked on other puzzles.
+
+If you write a metric of your own, watch for these:
+
+- __Keep it smooth__, as above, symmetric, and zero only for equal values.
+  The triangle inequality is proven for ours without the doubling near kings, and with it, none of 3 million triples of puzzles broke it.
+- __Prepare the query once.__
+  USearch calls `reset` with a query, `push` with up to 64 candidates, and `drain` for all their distances, so look the points up in `reset`.
+- __Point, don't copy.__
+  Candidates stay in place until `drain` returns.
+- __Load first, choose later.__
+  Compilers compare 16 squares at once if every byte is read before the first `?:`.
+  Reading `pieces[square]` inside of it, or chaining several `?:`, made our loop over 20 times slower.
+- __Give every thread its own__, as a metric remembers its query and candidates.
+- __Measure recall__ against a scan by the same metric.
+  A graph that suits one metric may lose neighbors by another, and a wider walk brings them back.
+
+Built-in metrics remain the faster choice for plain bits, as USearch compares many queries with many boards at once.
+
+```sh
+cmake -B build && cmake --build build --target chess
+build/chess --count 200000
+```
+
 Read [the article](https://ashvardanian.com/posts/abusing-vector-search/) for the idea behind these demos, and see [USearch](https://www.unum.cloud/engines/usearch) for the engine.
