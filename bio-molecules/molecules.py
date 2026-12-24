@@ -36,6 +36,7 @@ TraversalName = Literal["walk", "scan"]
 """Follow the links of a graph past most rows, or compare a query to all of them."""
 
 TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+"""Ways to visit the rows, as USearch calls them."""
 
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
 """Prefixes of GPUs in `--devices`."""
@@ -44,6 +45,16 @@ MOLECULE_TABLES_PATH = "usearch-molecules/data/example/parquet/0000000000-000100
 """First pair of tables in the public example, without their extensions."""
 
 NEIGHBORS_PER_QUERY = 10
+"""Most similar molecules to look for, besides the query itself."""
+
+GRAPH_CONNECTIVITY = 32
+"""Links per molecule."""
+
+GRAPH_EXPANSION = 128
+"""Candidates the graph picks those links from."""
+
+SEARCH_EXPANSION = 256
+"""Candidates kept during a walk, to miss fewer neighbors."""
 
 
 class MoleculeLibrary(NamedTuple):
@@ -126,13 +137,14 @@ def find_neighbors(
     view: MoleculeView, queries: NDArray[np.uint8] | NDArray[np.float16], setup: DeviceSetup
 ) -> NDArray[np.intp]:
     """Find one extra neighbor so removing the query still leaves a full list."""
-    # A scan follows no links, so its index gets as few as possible
-    connectivity, expansion_factor = (32, 128) if setup.traversal == Traversal.WALK else (2, 1)
-    index = setup.make_index(view.dimensions, view.metric, view.scalar, connectivity=connectivity).on(setup.executor)
+    index = setup.make_index(view.dimensions, view.metric, view.scalar, connectivity=GRAPH_CONNECTIVITY)
+    index = index.on(setup.executor)
     keys = np.arange(len(view.rows), dtype=np.uint64)
-    index.insert(keys, view.rows, dtype=view.scalar, expansion_factor=expansion_factor)
+    index.insert(keys, view.rows, dtype=view.scalar, expansion_factor=GRAPH_EXPANSION)
     wanted = NEIGHBORS_PER_QUERY + 1
-    matches = index.search(queries, wanted, dtype=view.scalar, traversal=setup.traversal, expansion_factor=256)
+    matches = index.search(
+        queries, wanted, dtype=view.scalar, traversal=setup.traversal, expansion_factor=SEARCH_EXPANSION
+    )
     if np.asarray(matches.counts).min() < wanted:
         raise ValueError("USearch returned too few neighbors")
     return keys_to_integers(matches.keys).astype(np.intp)

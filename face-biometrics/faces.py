@@ -58,12 +58,20 @@ TraversalName = Literal["walk", "scan"]
 """Follow the links of a graph past most rows, or compare a query to all of them."""
 
 TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+"""Ways to visit the rows, as USearch calls them."""
+
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "metal": GPUVendor.APPLE}
+"""Prefixes of GPUs in `--devices`."""
+
 FEATURE_DIMENSIONS: dict[FaceFeatures, int] = {"embedding": 128, "landmarks": 10}
+"""Numbers per face."""
+
 FEATURE_METRICS: dict[FaceFeatures, DenseMetric] = {
     "embedding": DenseMetric.ANGULAR,
     "landmarks": DenseMetric.EUCLIDEAN,
 }
+"""How to compare two faces."""
+
 TOLERATED_STRANGERS_SHARE = 0.01
 """Share of strangers we accept mistaking for an enrolled person."""
 

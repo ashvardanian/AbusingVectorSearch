@@ -56,6 +56,7 @@ TraversalName = Literal["walk", "scan"]
 """Follow the links of a graph past most rows, or compare a query to all of them."""
 
 TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+"""Ways to visit the rows, as USearch calls them."""
 
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD}
 """Prefixes of GPUs in `--devices`, without Metal, as it has no 64-bit floats for sight lines."""
@@ -73,6 +74,7 @@ ROW_STEP_DEGREES = 1 / 111_195
 """Height of a grid cell, about 1 meter from north to south."""
 
 EYE_HEIGHT_METRES = 1.7
+"""Height of a camera above the ground."""
 
 TARGET_LIFT_METRES = 0.5
 """Height of a target above its roof, as a point exactly on the grid can hide behind itself."""
@@ -81,11 +83,13 @@ SIGHT_LINE_STEP_METRES = 0.5
 """Distance between the checks along an exact sight line, half of a cell."""
 
 EARTH_RADIUS_METRES = 6_371_008.8
+"""Mean radius, for a planet simplified to a sphere."""
 
 REFRACTED_CURVATURE_SHARE = 1 / 7
 """Share of the Earth's curvature that air bends light by, same as in USearch."""
 
 VIEWPOINTS_COUNT = 400
+"""Random places to look around from when checking the accuracy."""
 
 NEIGHBORS_PER_QUERY = 10
 """Number of attractions that a plain nearest-neighbor search returns."""

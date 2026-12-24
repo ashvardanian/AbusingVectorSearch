@@ -42,8 +42,13 @@ InputType = Literal["float16", "bfloat16"]
 """Types that both inputs can have."""
 
 NUMKONG_INPUT_TYPES: dict[InputType, type[nk.float16 | nk.bfloat16]] = {"float16": nk.float16, "bfloat16": nk.bfloat16}
+"""Input types, as NumKong calls them."""
+
 USEARCH_INPUT_TYPES: dict[InputType, Scalar] = {"float16": Scalar.F16, "bfloat16": Scalar.BF16}
+"""Input types, as USearch calls them."""
+
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
+"""Prefixes of GPUs in `--devices`."""
 
 ROWS_PER_TILE = 10_000
 """Rows of `B` that every thread averages at once."""

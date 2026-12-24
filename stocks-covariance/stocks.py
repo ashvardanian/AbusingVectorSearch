@@ -54,6 +54,7 @@ TraversalName = Literal["walk", "scan"]
 """Follow the links of a graph past most rows, or compare a query to all of them."""
 
 TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+"""Ways to visit the rows, as USearch calls them."""
 
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
 """Prefixes of GPUs in `--devices`."""
@@ -83,8 +84,10 @@ FUND_SUMMARY_PATTERN = r"\bis an? [^.]*(?:[Cc]losed?[- ][Ee]nd|[Mm]utual [Ff]und
 """Matches "is a closed-end management investment company"."""
 
 NEIGHBORS_PER_QUERY = 10
+"""Most similar companies to look for, besides the query itself."""
 
 OUTSIDERS_PER_HOLDING = 4
+"""Similar companies to suggest for each one you hold."""
 
 GRAPH_CONNECTIVITY = 64
 """Links per company, twice the default, to miss fewer neighbors."""
@@ -207,20 +210,18 @@ class DeviceSetup(NamedTuple):
     """What runs the searches, how to make an index they can use, and how a query visits its rows."""
 
     executor: Executor
-    make_index: Callable[[Scalar], DenseIndex]
+    make_index: Callable[..., DenseIndex]
     traversal: Traversal
     threads: int
 
 
 def open_devices(devices: str, traversal: TraversalName, threads: int) -> DeviceSetup:
     """Start CPU threads, or open GPUs of one vendor by names like `cuda:0,cuda:1`."""
-    # A scan follows no links, so its index gets as few as possible
-    connectivity = GRAPH_CONNECTIVITY if traversal == "walk" else 2
     if devices == "cpu":
         executor = Executor.for_ram(threads=threads)
         # Idle threads would otherwise spin while the files load
         executor.drain()
-        make_index = partial(DenseIndex.init_ram, WINDOW_DAYS, DenseMetric.INNER, connectivity=connectivity)
+        make_index = partial(DenseIndex.init_ram, WINDOW_DAYS, DenseMetric.INNER)
         return DeviceSetup(executor, make_index, TRAVERSALS_BY_NAME[traversal], threads)
     prefixes, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
     vendor = GPU_VENDORS_BY_PREFIX.get(prefixes[0])
@@ -235,14 +236,13 @@ def open_devices(devices: str, traversal: TraversalName, threads: int) -> Device
         raise SystemExit(f"USearch can't open {devices}: {error}") from None
     if Arena(executor).describe().vendor != vendor:
         raise SystemExit(f"USearch wasn't built for {devices}")
-    geometry = (WINDOW_DAYS, DenseMetric.INNER)
-    make_index = partial(DenseIndex.init_vram, *geometry, connectivity=connectivity, devices=ordinals)
+    make_index = partial(DenseIndex.init_vram, WINDOW_DAYS, DenseMetric.INNER, devices=ordinals)
     return DeviceSetup(executor, make_index, TRAVERSALS_BY_NAME[traversal], threads)
 
 
 def index_stocks(rows: nk.Tensor, scalar: Scalar, setup: DeviceSetup) -> DenseIndex:
     """Index rows under their row numbers."""
-    index = setup.make_index(scalar)
+    index = setup.make_index(scalar, connectivity=GRAPH_CONNECTIVITY)
     index.on(setup.executor).insert(np.arange(len(rows)), rows)
     return index
 

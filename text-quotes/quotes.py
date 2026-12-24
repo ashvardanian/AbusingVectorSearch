@@ -85,6 +85,7 @@ TraversalName = Literal["walk", "scan"]
 """Follow the links of a graph past most posts, or compare a quote to all of them."""
 
 TRAVERSALS_BY_NAME: dict[TraversalName, Traversal] = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+"""Ways to visit the rows, as USearch calls them."""
 
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
 """Prefixes of GPUs in `--devices`."""
@@ -99,6 +100,7 @@ GRAPH_EXPANSION = 1024
 """Posts a graph walk keeps in sight, many as damaged quotes have no close neighbors to guide it."""
 
 QUOTES_PER_DAMAGE = 1000
+"""Posts to quote wrongly in every way, when counting how many are still found."""
 
 
 class DeviceSetup(NamedTuple):

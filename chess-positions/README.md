@@ -31,8 +31,8 @@ The distance between two boards is the Jaccard distance: of all the bits set on 
 Identical boards are at 0, and boards with nothing in common are at 1.
 The demo tries it on two sets of bits:
 
-- __Jaccard__ marks the squares where pieces stand.
-- __Attacks__ marks the squares that pieces attack or defend, so a bishop counts for its whole open diagonal.
+- __Piece overlap__ marks the squares where pieces stand.
+- __Attack overlap__ marks the squares that pieces attack or defend, so a bishop counts for its whole open diagonal.
 
 [USearch](https://www.unum.cloud/engines/usearch) stores the bits as they are and links similar boards into a graph.
 A search then walks from board to board towards the query, and meets only a small part of them.
@@ -64,13 +64,13 @@ Lichess labels every puzzle with themes, which the search never sees.
 A neighbor counts if it shares a tactical theme with the query, such as a fork or a pin, while themes about length, phase or outcome are ignored.
 These are the 10 nearest of 1,000,000 puzzles for 2,000 others, leaving out puzzles from the same game:
 
-| Neighbors picked by  | Shared tactic | Error | Recall@10 | Search time |
-| :------------------- | ------------: | ----: | --------: | ----------: |
-| Random pairs         |          8.0% |  0.2% |         … |           … |
-| Jaccard, exact scan  |         26.1% |  0.6% |    100.0% |      1.02 s |
-| Jaccard, graph       |         25.9% |  0.6% |     95.9% |      0.29 s |
-| Attacks, exact scan  |         30.4% |  0.6% |    100.0% |      0.97 s |
-| Attacks, graph       |         30.4% |  0.6% |     96.4% |      0.31 s |
+| Neighbors picked by        | Shared tactic | Error | Recall@10 | Search time |
+| :------------------------- | ------------: | ----: | --------: | ----------: |
+| Random pairs               |          8.0% |  0.2% |         … |           … |
+| Piece overlap, exact scan  |         26.1% |  0.6% |    100.0% |      1.02 s |
+| Piece overlap, graph walk  |         25.9% |  0.6% |     95.9% |      0.29 s |
+| Attack overlap, exact scan |         30.4% |  0.6% |    100.0% |      0.97 s |
+| Attack overlap, graph walk |         30.4% |  0.6% |     96.4% |      0.31 s |
 
 > The error is one standard error over the queries, and recall is the share of neighbors as close as the exact ones.
 > Search time covers all queries, on 4 threads of a busy Apple M5 Pro.
@@ -100,7 +100,7 @@ Then compare both sets of bits on a million puzzles, or only one of them on fewe
 
 ```sh
 uv run chess.py
-uv run chess.py --metric attacks --count 200000
+uv run chess.py --metric attack-overlap --count 200000
 ```
 
 The puzzles are in the public domain, released by Lichess under [Creative Commons CC0](https://creativecommons.org/publicdomain/zero/1.0/).
@@ -155,7 +155,7 @@ int const points = std::max({differ ? 0 : both, differ & 15 ? 0 : piece, differ 
 ```
 
 With another table, the same code gives 1 point for the same piece on the same square.
-That __piece overlap__ is the first metric of the Python version.
+That is the __piece overlap__ of the Python version.
 
 Chessboards are a discrete surface without gradients, where one move can change everything.
 A search moves to whichever neighbor is closer to the query, so the metric has to bring a slope of its own, with many small differences and few ties:

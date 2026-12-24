@@ -107,6 +107,6 @@ Graph builds can also vary between runs.
 
 At this size the new scan beats both graph walks on both representations.
 The older engine built the graphs faster and its walks were faster, especially for fingerprints.
-A scan needs no links, so the demo only builds a graph for a walk, and the download takes most of the time.
+A scan and a walk read the same index, so the demo always builds the graphs, which takes about as long as the download.
 
 Read [Abusing Vector Search](https://ashvardanian.com/posts/abusing-vector-search/) for the other demos.

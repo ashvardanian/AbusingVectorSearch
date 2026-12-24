@@ -32,6 +32,7 @@ use sz::StringZillableBinary;
 use us::DenseVerbs;
 use usearch as us;
 
+/// Prefixes of GPUs in `--devices`.
 const GPU_VENDORS_BY_PREFIX: [(&str, us::GPUVendor); 3] =
     [("cuda", us::GPUVendor::Nvidia), ("rocm", us::GPUVendor::Amd), ("metal", us::GPUVendor::Apple)];
 
@@ -47,8 +48,10 @@ const PRICES_PER_COMPANY: usize = 2 * WINDOW_DAYS + MAX_DELAY_DAYS + 1;
 /// Company whose trading days all others must share.
 const CALENDAR_TICKER: &str = "AAPL";
 
+/// Most similar companies to look for, besides the query itself.
 const NEIGHBORS_PER_QUERY: usize = 10;
 
+/// Similar companies to suggest for each one you hold.
 const OUTSIDERS_PER_HOLDING: usize = 4;
 
 /// Links per company, twice the default, to miss fewer neighbors.
@@ -338,7 +341,6 @@ struct DeviceSetup {
     executor: us::Executor,
     init_index: fn(&us::DenseOptions, &[i32]) -> us::Result<us::DenseIndex>,
     ordinals: Vec<i32>,
-    connectivity: usize,
     traversal: us::Traversal,
 }
 
@@ -353,17 +355,16 @@ fn parse_gpus(devices: &str) -> Option<(us::GPUVendor, Vec<i32>)> {
 
 /// Starts CPU threads, or opens GPUs of one vendor by names like `cuda:0,cuda:1`.
 fn open_devices(devices: &str, traversal: TraversalName, threads: usize) -> AnyResult<DeviceSetup> {
-    let (traversal, connectivity) = match traversal {
-        TraversalName::Walk => (us::Traversal::Walk, GRAPH_CONNECTIVITY),
-        // A scan follows no links, so its index gets as few as possible
-        TraversalName::Scan => (us::Traversal::Scan, 2),
+    let traversal = match traversal {
+        TraversalName::Walk => us::Traversal::Walk,
+        TraversalName::Scan => us::Traversal::Scan,
     };
     if devices == "cpu" {
         let executor = us::Executor::for_ram(&[], None, threads, 0)?;
         // Idle threads would otherwise spin while the files load
         executor.drain(us::Mood::Parked)?;
         let init_index = us::DenseIndex::init_ram;
-        return Ok(DeviceSetup { executor, init_index, ordinals: Vec::new(), connectivity, traversal });
+        return Ok(DeviceSetup { executor, init_index, ordinals: Vec::new(), traversal });
     }
     let (vendor, ordinals) =
         parse_gpus(devices).ok_or("--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1")?;
@@ -375,7 +376,7 @@ fn open_devices(devices: &str, traversal: TraversalName, threads: usize) -> AnyR
     if us::Arena::new_in(&executor)?.describe()?.vendor != vendor {
         return Err(format!("USearch wasn't built for {devices}").into());
     }
-    Ok(DeviceSetup { executor, init_index: us::DenseIndex::init_vram, ordinals, connectivity, traversal })
+    Ok(DeviceSetup { executor, init_index: us::DenseIndex::init_vram, ordinals, traversal })
 }
 
 /// Numbers all rows, to serve as their keys.
@@ -389,7 +390,7 @@ fn index_stocks<Value: us::Element>(rows: &nk::Matrix<Value>, setup: &DeviceSetu
         dimensions: WINDOW_DAYS,
         metric: us::DenseMetric::Inner,
         quantization: Value::SCALAR,
-        connectivity: setup.connectivity,
+        connectivity: GRAPH_CONNECTIVITY,
         ..us::DenseOptions::default()
     };
     let index = (setup.init_index)(&options, &setup.ordinals)?;

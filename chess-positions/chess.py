@@ -10,8 +10,8 @@ up the board. A color-flipped position is then the same position, and the librar
 
 Two sets of bits compete, neither seeing the themes that Lichess gave the puzzles:
 
-- `jaccard`, the baseline: the squares the pieces stand on.
-- `attacks`: the squares the pieces attack or defend.
+- Piece overlap, the baseline: the squares the pieces stand on.
+- Attack overlap: the squares the pieces attack or defend.
 
 Expects the CC0 puzzles of Lichess, about 1.2 GB once unpacked with `zstd -d`: https://database.lichess.org/#puzzles
 
@@ -21,8 +21,9 @@ Date: December 23, 2026
 """
 
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from enum import Enum, IntEnum
 from time import perf_counter
-from typing import Literal, NamedTuple, cast, get_args
+from typing import NamedTuple, cast
 
 import numba as nb
 import numkong as nk
@@ -33,8 +34,19 @@ from usearch import DenseIndex, DenseMetric, Executor, Scalar, Traversal
 from usearch.keys import keys_to_integers
 
 
-Metric = Literal["jaccard", "attacks"]
-"""Which bits the Jaccard distance compares: the occupied squares or the attacked ones."""
+class Metric(Enum):
+    """Which bits the Jaccard distance compares: the squares that pieces stand on, or those they attack or defend."""
+
+    PIECE_OVERLAP = "piece-overlap"
+    ATTACK_OVERLAP = "attack-overlap"
+
+
+class Side(IntEnum):
+    """Whose move it was, as Numba needs integers."""
+
+    WHITE = 0
+    BLACK = 1
+
 
 type Bitboards = NDArray[np.uint64]
 """A row per position and a column per entry of `PIECE_LETTERS`, with A1 in the lowest bit and H8 in the highest."""
@@ -81,6 +93,12 @@ NEIGHBORS_PER_QUERY = 10
 CANDIDATES_PER_QUERY = 128
 """How many candidates a search keeps, sparing some for the puzzles from the game of the query."""
 
+GRAPH_CONNECTIVITY = 32
+"""How many neighbors the graph links every board to."""
+
+GRAPH_EXPANSION = 128
+"""How many candidates the graph picks those neighbors from."""
+
 
 class Puzzles(NamedTuple):
     """Puzzles as columns, with a row per puzzle in each."""
@@ -98,6 +116,7 @@ class Ranking(NamedTuple):
     name: str
     neighbors: NDArray[np.intp]
     recall: float
+    search_seconds: float
 
 
 COLUMN_BY_LETTER = np.array([max(PIECE_LETTERS.find(chr(letter)), 0) for letter in range(256)])
@@ -124,8 +143,8 @@ def place_pieces(fen: NDArray[np.uint8], board: Bitboards) -> None:
 
 
 @nb.njit
-def play_move(move: NDArray[np.int64], board: Bitboards) -> bool:
-    """Play a move like `e7e8q` on a board with reversed ranks, and tell if White made it."""
+def play_move(move: NDArray[np.int64], board: Bitboards) -> Side:
+    """Play a move like `e7e8q` on a board with reversed ranks, and tell whose move it was."""
     origin, target = (ord("8") - move[1]) * 8 + move[0] - ord("a"), (ord("8") - move[3]) * 8 + move[2] - ord("a")
     files, lifted, landed = move[2] - move[0], LOWEST_BIT << origin, LOWEST_BIT << target
     mover, captured = 0, False
@@ -141,7 +160,7 @@ def play_move(move: NDArray[np.int64], board: Bitboards) -> bool:
     if mover % 6 == PIECE_LETTERS.index("K") and abs(files) == 2:
         board[mover - 2] ^= LOWEST_BIT << (origin + (3 if files > 0 else -4)) | LOWEST_BIT << (origin + files // 2)
     board[mover + COLUMN_BY_LETTER[move[4]] - 6 if move[4] > ord(" ") else mover] |= landed
-    return mover < 6
+    return Side.WHITE if mover < 6 else Side.BLACK
 
 
 @nb.njit
@@ -206,7 +225,7 @@ def decode_positions(fens: NDArray[np.uint8], moves: NDArray[np.uint8], boards: 
     for row in nb.prange(len(fens)):
         board = boards[row]
         place_pieces(fens[row], board)
-        if play_move(moves[row].astype(np.int64), board):
+        if play_move(moves[row].astype(np.int64), board) == Side.WHITE:
             # Black already plays up, and only has to come first
             for column in range(6):
                 board[column], board[column + 6] = board[column + 6], board[column]
@@ -272,26 +291,29 @@ def places_from_other_games(puzzles: Puzzles, queries: Puzzles, rows: NDArray[np
 
 def rank_puzzles_by_overlap(metric: Metric, puzzles: Puzzles, queries: Puzzles, executor: Executor) -> list[Ranking]:
     """Index all puzzles, and rank them for every query by a scan and by the graph."""
-    boards, wanted = (part.pieces if metric == "jaccard" else part.attacks for part in (puzzles, queries))
+    boards, wanted = (part.pieces if metric == Metric.PIECE_OVERLAP else part.attacks for part in (puzzles, queries))
     index = DenseIndex.init_ram(
-        dimensions=boards.shape[1], metric=DenseMetric.JACCARD, quantization=Scalar.U1X8, connectivity=32
+        dimensions=boards.shape[1],
+        metric=DenseMetric.JACCARD,
+        quantization=Scalar.U1X8,
+        connectivity=GRAPH_CONNECTIVITY,
     )
-    print(f"{metric}:")
     start = perf_counter()
     index.reserve(len(boards))
-    index.on(executor).insert(np.arange(len(boards)), boards, dtype=Scalar.U1X8, expansion_factor=CANDIDATES_PER_QUERY)
-    print(f"- Built a graph in {perf_counter() - start:.1f} s")
+    index.on(executor).insert(np.arange(len(boards)), boards, dtype=Scalar.U1X8, expansion_factor=GRAPH_EXPANSION)
+    name = metric.value.replace("-", " ")
+    print(f"{name}: linked all puzzles in {perf_counter() - start:.1f} s")
 
     rankings = []
     farthest = np.empty(0)
-    for name, traversal in (("exact scan", Traversal.SCAN), ("graph", Traversal.WALK)):
+    for search, traversal in (("exact scan", Traversal.SCAN), ("graph walk", Traversal.WALK)):
         start = perf_counter()
         matches = index.on(executor).search(
             wanted, CANDIDATES_PER_QUERY, dtype=Scalar.U1X8, expansion_factor=CANDIDATES_PER_QUERY, traversal=traversal
         )
-        print(f"- Finished the {name} for all queries in {perf_counter() - start:.2f} s")
+        seconds = perf_counter() - start
         if np.asarray(matches.counts).min() < CANDIDATES_PER_QUERY:
-            raise SystemExit(f"The {name} found too few puzzles")
+            raise SystemExit(f"The {search} found too few puzzles")
         rows = keys_to_integers(matches.keys).astype(np.intp)
         places = places_from_other_games(puzzles, queries, rows)
         distances = np.take_along_axis(np.asarray(matches.distances), places, axis=1)
@@ -299,7 +321,7 @@ def rank_puzzles_by_overlap(metric: Metric, puzzles: Puzzles, queries: Puzzles, 
             farthest = distances[:, -1:]
         # Many puzzles are equally far, so any one as close as the last exact neighbor counts
         recall = float((distances <= farthest).mean())
-        rankings.append(Ranking(f"{metric}, {name}", np.take_along_axis(rows, places, axis=1), recall))
+        rankings.append(Ranking(f"{name}, {search}", np.take_along_axis(rows, places, axis=1), recall, seconds))
     return rankings
 
 
@@ -307,7 +329,7 @@ def rank_puzzles_randomly(puzzles: Puzzles, queries: Puzzles) -> Ranking:
     """Draw puzzles from other games for every query."""
     rows = np.random.default_rng(0).integers(len(puzzles.table), size=(len(queries.table), CANDIDATES_PER_QUERY))
     places = places_from_other_games(puzzles, queries, rows)
-    return Ranking("random pairs", np.take_along_axis(rows, places, axis=1), 0.0)
+    return Ranking("random pairs", np.take_along_axis(rows, places, axis=1), 0.0, 0.0)
 
 
 def shares_of_same_tactic(puzzles: Puzzles, queries: Puzzles, neighbors: NDArray[np.intp]) -> NDArray[np.float64]:
@@ -318,14 +340,14 @@ def shares_of_same_tactic(puzzles: Puzzles, queries: Puzzles, neighbors: NDArray
 def print_tactic_scores(puzzles: Puzzles, queries: Puzzles, rankings: list[Ranking]) -> None:
     """Print how often neighbors share a tactic, and the gain over the first metric, query by query."""
     baseline = shares_of_same_tactic(puzzles, queries, rankings[0].neighbors)
-    print(f"\n{'10 nearest':<22} {'Same tactic':>13} {'Over baseline':>16} {'Recall@10':>10}")
-    for name, neighbors, recall in [rank_puzzles_randomly(puzzles, queries), *rankings]:
+    print(f"\n{'10 nearest':<26} {'Same tactic':>13} {'Over baseline':>16} {'Recall@10':>10} {'Search':>8}")
+    for name, neighbors, recall, seconds in [rank_puzzles_randomly(puzzles, queries), *rankings]:
         shares = shares_of_same_tactic(puzzles, queries, neighbors)
         gains = shares - baseline
         share_error, gain_error = (values.std() / len(values) ** 0.5 for values in (shares, gains))
         print(
-            f"{name:<22} {shares.mean():6.1%} ± {share_error * 100:.1f} "
-            f"{gains.mean() * 100:+10.1f} ± {gain_error * 100:.1f} {recall:10.1%}"
+            f"{name:<26} {shares.mean():6.1%} ± {share_error * 100:.1f} "
+            f"{gains.mean() * 100:+10.1f} ± {gain_error * 100:.1f} {recall:10.1%} {seconds:6.2f} s"
         )
 
 
@@ -366,8 +388,8 @@ def main() -> None:
     parser.add_argument(
         "--metric",
         nargs="+",
-        choices=get_args(Metric),
-        default=get_args(Metric),
+        choices=[metric.value for metric in Metric],
+        default=[metric.value for metric in Metric],
         help="Metrics to compare, the first being the baseline",
     )
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
@@ -384,8 +406,8 @@ def main() -> None:
     with Executor.for_ram(threads=arguments.threads) as executor:
         rankings = [
             ranking
-            for metric in arguments.metric
-            for ranking in rank_puzzles_by_overlap(metric, puzzles, queries, executor)
+            for value in arguments.metric
+            for ranking in rank_puzzles_by_overlap(Metric(value), puzzles, queries, executor)
         ]
     print_tactic_scores(puzzles, queries, rankings)
     print_example(puzzles, queries, rankings[-2])
