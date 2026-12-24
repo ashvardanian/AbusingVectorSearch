@@ -92,11 +92,21 @@ I took many overlapping windows per company, and tuned every search to find near
 
 > 100,425 vectors, 4,017 queries and at least 99.3% recall, on a busy Apple M5 Pro.
 
-Plain Python spends most of its time elsewhere, parsing thousands of CSV files one by one.
+[Parsing text with Pandas](https://www.unum.cloud/blog/pandas) used to take longer than all of the scoring.
+Only the last days of each company matter, so [StringZilla](https://github.com/ashvardanian/StringZilla) maps every CSV into memory, and splits its last fields from the end:
+
+| Loading prices             | CPU time |
+| :------------------------- | -------: |
+| Pandas, whole files        |   4.32 s |
+| Pandas, last lines         |   1.57 s |
+| Python `bytes`, last lines |   1.09 s |
+| StringZilla v6, last lines |   0.83 s |
+
+> 4,699 CSV files on one thread of a busy Apple M5 Pro, giving the same prices bit for bit.
 
 ## Running It
 
-You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as both libraries build from source in about a minute.
+You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as all three libraries build from source in about a minute.
 Two datasets go next to the script:
 
 - [Stock Market Dataset](https://www.kaggle.com/datasets/jacksoncrow/stock-market-dataset), public domain under CC0, a 548 MB archive with a `stocks` folder.

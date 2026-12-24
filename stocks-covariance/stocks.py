@@ -44,6 +44,7 @@ from typing import Literal, get_args
 import numkong as nk
 import numpy as np
 import pandas as pd
+import stringzilla as sz
 from numpy.typing import NDArray
 from usearch import Arena, DenseIndex, DenseMetric, Executor, Scalar
 from usearch.keys import keys_to_integers
@@ -60,6 +61,9 @@ MAX_DELAY = 5
 
 LISTED_DAYS = 2 * DAYS + MAX_DELAY + 1
 """Trading days a company must be listed for, enough for returns over two delayed windows."""
+
+COLUMNS = 7
+"""Fields per line of a CSV: the date, 4 prices with the closing one last, the adjusted one and the volume."""
 
 CALENDAR_TICKER = "AAPL"
 """Company whose trading days all others must share."""
@@ -85,7 +89,7 @@ class Market:
     """Companies with an industry number each, and their closing prices as rows of one matrix."""
 
     companies: pd.Series
-    dates: NDArray[np.str_]
+    dates: sz.Strings
     prices: NDArray[np.float32]
 
 
@@ -100,27 +104,29 @@ def load_companies(equities: Path, stocks: Path) -> pd.Series:
     return pd.Series(pd.factorize(table["industry"])[0], index=table.index)
 
 
-def read_closes(path: Path) -> pd.DataFrame:
-    """Read the last dates and closing prices of a company."""
-    return pd.read_csv(path, usecols=["Date", "Close"], dtype={"Close": np.float32}).iloc[-LISTED_DAYS:]
+def read_closes(path: Path) -> tuple[sz.Strings, sz.Strings]:
+    """Map a CSV into memory, and split its last dates and closing prices from the end."""
+    text = sz.String(sz.File(str(path))).rstrip("\n")
+    fields = text.rsplit_byteset(",\n", maxsplit=COLUMNS * LISTED_DAYS)[-COLUMNS * LISTED_DAYS :]
+    return fields[::COLUMNS], fields[4::COLUMNS]
 
 
 def load_market(stocks: Path, companies: pd.Series) -> Market:
     """Fill one matrix with the prices of all companies that traded on every listed day."""
-    dates = read_closes(stocks / f"{CALENDAR_TICKER}.csv")["Date"].to_numpy(dtype=np.str_)
+    calendar, _ = read_closes(stocks / f"{CALENDAR_TICKER}.csv")
     prices = np.empty((len(companies), LISTED_DAYS), dtype=np.float32)
     is_listed = np.zeros(len(companies), dtype=np.bool_)
     count = 0
     for company, ticker in enumerate(companies.index):
-        table = read_closes(stocks / f"{ticker}.csv")
-        if not np.array_equal(table["Date"], dates):
+        dates, closes = read_closes(stocks / f"{ticker}.csv")
+        if not dates == calendar:  # noqa: SIM201
             continue
         row = prices[count]
-        row[:] = table["Close"]
+        row[:] = np.fromiter(closes, dtype=np.float32, count=LISTED_DAYS)
         # A constant price has no correlation, and USearch can't rank the NaN it leads to
         is_listed[company] = (row > 0).all() and np.count_nonzero(row[1:] != row[:-1]) > LISTED_DAYS // 2
         count += is_listed[company]
-    return Market(companies.loc[is_listed], dates, prices[:count])
+    return Market(companies.loc[is_listed], calendar, prices[:count])
 
 
 def center(rows: NDArray[np.float32]) -> None:
