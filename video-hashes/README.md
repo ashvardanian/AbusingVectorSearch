@@ -119,6 +119,18 @@ With one frame there is nothing to add up, so both do about the same.
 With two, votes often tie, while MaxSim still knows which video fits both frames better.
 Votes for a video that was never indexed still pile up on some other one, so their lead says little about the answer.
 
+Sampling more frames of every second doesn't help either, but indexing them takes much longer:
+
+| Frames per second | Frames per clip | Ranked first | And trusted | Time, Python | Time, C |
+| ----------------: | --------------: | -----------: | ----------: | -----------: | ------: |
+|                 1 |             100 |          95% |         76% |         25 s |    13 s |
+|                 4 |              10 |          96% |         84% |         29 s |    19 s |
+|                 4 |             100 |          96% |         84% |         33 s |    28 s |
+|                30 |              10 |          95% |         82% |        260 s |   170 s |
+|                30 |             100 |          96% |         81% |        410 s |   340 s |
+
+> The same hardest clips, and whole runs with the exact check, on an Intel Core i9-13950HX with 20 threads.
+
 The graph finds the same video as an exact MaxSim on nearly all clips, and pays off with much larger collections.
 
 ## Running It
@@ -154,8 +166,9 @@ The bridge film is [Tacoma Narrows Bridge destruction](https://commons.wikimedia
 ## In C
 
 The C version calls the same FFmpeg libraries, USearch and NumKong directly, and prints the same scores.
-[ForkUnion](https://github.com/ashvardanian/ForkUnion) hands out the files to threads, each of which decodes its own file and collects the pictures without locks.
-It also turns videos upright that phones stored sideways.
+One thread drives all of its work, in batches of a fixed size that use all cores.
+While [ForkUnion](https://github.com/ashvardanian/ForkUnion) decodes the next batch on all cores, USearch indexes or matches the last one on GPUs, or takes turns with it on CPUs.
+The program also turns videos upright that phones stored sideways.
 
 You need CMake 4.3 or newer, the development files of FFmpeg, and GCC or Clang with C23 support.
 Run `clips.py` once before, as it cuts the damaged clips:

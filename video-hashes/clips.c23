@@ -14,7 +14,8 @@
  *  - USearch indexes every picture on its own, with all pictures of a video sharing one key.
  *  - NumKong compares every clip to all indexed pictures, to count how often the graph picks
  *    another video.
- *  - ForkUnion spreads the files over threads, and each reuses one buffer for all of its files.
+ *  - ForkUnion decodes one batch in the background, while USearch indexes or matches the previous
+ *    one on GPUs, or after that on CPU threads. The main thread only hands out the batches.
  *
  *  Every fourth video stays out of the index, and its clips should match nothing. The damaged clips
  *  come from the first run of @c clips.py. To search on a GPU, configure USearch with its kernels,
@@ -29,8 +30,7 @@
 #include <errno.h>     // `EAGAIN`, `EINVAL`, `ENOMEM`
 #include <limits.h>    // `PATH_MAX`
 #include <math.h>      // `lround`
-#include <stdatomic.h> // `_Atomic`, `atomic_compare_exchange_strong`
-#include <stdckdint.h> // `ckd_add`, `ckd_mul`
+#include <stdatomic.h> // `_Atomic`, `atomic_compare_exchange_strong`, `atomic_fetch_add`
 #include <stddef.h>    // `size_t`, `ptrdiff_t`
 #include <stdint.h>    // `int32_t`, `int64_t`, `INT64_MIN`
 #include <stdio.h>     // `printf`, `fprintf`, `snprintf`, `sscanf`, `fputs`, `stderr`
@@ -39,7 +39,6 @@
 
 #include <dirent.h> // `scandir`, `alphasort`, `struct dirent`
 #include <getopt.h> // `getopt_long`, `struct option`, `optarg`
-#include <unistd.h> // `usleep`
 
 #include <libavcodec/avcodec.h>     // `avcodec_receive_frame`, `avcodec_send_packet`
 #include <libavcodec/packet.h>      // `av_packet_side_data_get`, `AVPacket`
@@ -55,7 +54,7 @@
 #include <libavutil/mathematics.h>  // `av_rescale_q`
 
 #include <forkunion/forkunion.h> // `fu_pool_t`, `fu_topology_t`, `fu_pool_for_n_dynamic`
-#include <numkong/numkong.h>     // `nk_dots_packed_i8_best`, `nk_reduce_minmax_i32_best`
+#include <numkong/numkong.h>     // `nk_dots_pack_i8_best`, `nk_dots_packed_i8_best`
 #include <usearch/usearch.h>     // `usearch_dense_index_t`, `usearch_dense_maxsim`
 
 /** Pictures are squares of gray pixels. */
@@ -73,8 +72,14 @@ constexpr size_t clips_per_video_k = 3;
 /** Candidates kept by every walk of the graph, as more rarely change which video wins. */
 constexpr size_t graph_expansion_k = 64;
 
-/** Rounds of repairs to a graph built on the GPU, as later ones change little. */
+/** Rounds of repairs on GPUs, which leave equal pictures of still scenes out of the graph. */
 constexpr size_t graph_refinements_k = 3;
+
+/** Large enough to keep GPUs busy, and small enough to start indexing early. */
+constexpr size_t pictures_per_batch_k = 1 << 15;
+
+/** Pictures compared to a clip at once by the exact check. */
+constexpr size_t pictures_per_product_k = 256;
 
 constexpr size_t max_devices_k = 16;
 
@@ -87,12 +92,12 @@ constexpr uint32_t no_video_k = UINT32_MAX;
 /** Ratio between the scores of the best video and the runner-up, to trust the best. */
 constexpr double min_score_lead_k = 1.2;
 
-/** FFmpeg filters that turn a file into one tiny picture per frame, sampled at a fixed rate. */
-static char const whole_frame_filters_k[] = "fps=4,format=gray,scale=8:8:flags=area";
+/** FFmpeg filters that turn a sampled frame into one tiny picture. */
+static char const whole_frame_filters_k[] = "format=gray,scale=8:8:flags=area";
 
 /** The same for every frame as a whole, its center and its corners, stacked in one tall picture. */
 static char const cropped_frame_filters_k[] =
-    "fps=4,format=gray,split=6[picture0][picture1][picture2][picture3][picture4][picture5];" //
+    "format=gray,split=6[picture0][picture1][picture2][picture3][picture4][picture5];"       //
     "[picture0]null,scale=8:8:flags=area[picture0];"                                         //
     "[picture1]crop=iw*0.85:ih*0.85:(iw-ow)*0.5:(ih-oh)*0.5,scale=8:8:flags=area[picture1];" //
     "[picture2]crop=iw*0.85:ih*0.85:(iw-ow)*0:(ih-oh)*0,scale=8:8:flags=area[picture2];"     //
@@ -121,18 +126,12 @@ typedef struct tracing_options_t {
     char const* clips_path;
     char const* clip_path;
     char const* device_names;
-    size_t max_clip_frames;
+    size_t frames_per_second;
+    size_t frames_per_clip;
     size_t threads_count;
     matching_method_t method;
     usearch_traversal_t traversal;
 } tracing_options_t;
-
-/** Grows, but never shrinks. */
-typedef struct picture_buffer_t {
-    picture_signs_t* rows;
-    size_t count;
-    size_t capacity;
-} picture_buffer_t;
 
 /** One file on its way through FFmpeg, and the packet and frames reused by the next one. */
 typedef struct video_decoder_t {
@@ -144,6 +143,7 @@ typedef struct video_decoder_t {
     AVFrame* filtered_frame;
     AVStream* video_stream;
     char const* filters_text;
+    size_t frames_per_second;
 
     /** In the time base of the stream. */
     int64_t last_frame_end;
@@ -152,50 +152,75 @@ typedef struct video_decoder_t {
 /** Everything a thread reuses from one file to the next. */
 typedef struct thread_state_t {
     video_decoder_t decoder;
-    picture_buffer_t pictures;
-    usearch_arena_t matches_arena;
 
-    /** Inner products of all frames of a clip with all pictures of a video. */
+    /** The one in @c decoder, which stays open from batch to batch. */
+    size_t open_video;
+
+    /** All frames of a clip, before some are picked. */
+    picture_signs_t clip_pictures[pictures_per_batch_k];
+
+    /** A clip rearranged for the fastest kernels of this CPU, then its products with pictures. */
+    unsigned char* packed_clip;
     nk_i32_t* inner_products;
 } thread_state_t;
 
-/** Until the video is read, @c pictures_count is an upper estimate. */
-typedef struct indexed_video_t {
-    size_t packed_offset;
-    size_t pictures_count;
-} indexed_video_t;
+/** Pictures of videos with their numbers as keys, or of clips with the first picture of each. */
+typedef struct picture_batch_t {
+    picture_signs_t pictures[pictures_per_batch_k];
+    usearch_key_t keys[pictures_per_batch_k];
+    size_t clip_offsets[pictures_per_batch_k + 1];
+    atomic_size_t count;
+} picture_batch_t;
 
 typedef struct clip_match_t {
+    size_t frames_count;
     uint32_t expected_video;
     uint32_t closest_video;
     uint32_t closest_video_exactly;
 
     /** The closest one, or @c no_video_k if the lead is too small to trust. */
     uint32_t traced_video;
+    int64_t exact_score;
 } clip_match_t;
 
 /** Everything that outlives a function, freed by @c close_tracing_session. */
 typedef struct tracing_session_t {
     tracing_options_t options;
     struct dirent** video_files;
-    indexed_video_t* indexed_videos;
     size_t videos_count;
     clip_match_t* clip_matches;
     size_t clips_count;
+    size_t clips_per_damage;
+
+    /** Room for @c frames_per_clip of every clip, with zeros after shorter ones. */
+    picture_signs_t* clip_pictures;
+
+    /** Threads take files one by one, until they fill @c decoded_batch or reach @c clips_end. */
+    atomic_size_t next_video;
+    atomic_size_t next_clip;
+    size_t clips_end;
+    picture_batch_t* decoded_batch;
+    picture_batch_t* batches;
 
     fu_topology_t topology;
     fu_pool_t thread_pool;
     thread_state_t* thread_states;
     size_t threads_count;
+    fu_generation_t started_work;
     _Atomic(failure_message_t) first_failure;
     char first_failure_text[max_path_bytes_k + AV_ERROR_MAX_STRING_SIZE];
 
-    /** Without GPUs, @c nullptr to search on the calling thread. */
+    /** Runs one call at a time, on all CPU threads or GPUs. */
     usearch_executor_t search_executor;
+    usearch_arena_t matches_arena;
     usearch_dense_index_t picture_index;
 
-    /** All indexed videos, rearranged for the fastest kernels of this CPU, then all products. */
-    unsigned char* packed_videos;
+    /** One video, read back from the index for the exact check. */
+    usearch_rows_view_t checked_pictures;
+    size_t checked_count;
+    uint32_t checked_video;
+
+    bool uses_gpus;
     nk_capability_t cpu_capabilities;
 } tracing_session_t;
 
@@ -217,22 +242,6 @@ static void record_failure(tracing_session_t* session, char const* path, char co
     failure_message_t healthy = nullptr;
     if (atomic_compare_exchange_strong(&session->first_failure, &healthy, session->first_failure_text))
         snprintf(session->first_failure_text, sizeof(session->first_failure_text), "%s: %s", path, reason);
-}
-
-/** Adds room for more pictures, and returns the first of them. */
-[[nodiscard]] static picture_signs_t* append_pictures(picture_buffer_t* pictures, size_t count) {
-    size_t const needed = pictures->count + count;
-    if (needed > pictures->capacity) {
-        size_t const capacity = needed + pictures->capacity;
-        size_t bytes = 0;
-        if (ckd_mul(&bytes, capacity, sizeof(picture_signs_t))) return nullptr;
-        picture_signs_t* const rows = realloc(pictures->rows, bytes);
-        if (!rows) return nullptr;
-        pictures->rows = rows;
-        pictures->capacity = capacity;
-    }
-    pictures->count = needed;
-    return pictures->rows + needed - count;
 }
 
 /** Frees what FFmpeg can't reuse for another file. */
@@ -268,7 +277,7 @@ static char const* rotation_filters_for(AVCodecParameters const* parameters) {
     AVPacketSideData const* const matrix = av_packet_side_data_get(
         parameters->coded_side_data, parameters->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
     if (!matrix) return quarters[0];
-    return quarters[lround(av_display_rotation_get((int32_t const*)matrix->data) / 90) & 3];
+    return quarters[lround(av_display_rotation_get((void const*)matrix->data) / 90) & 3];
 }
 
 /** Describes frames like the first one to the filters, as its format is certain. */
@@ -280,9 +289,10 @@ static char const* rotation_filters_for(AVCodecParameters const* parameters) {
     int const length = snprintf(
         text, sizeof(text),
         "buffer@source=width=%d:height=%d:pix_fmt=%d:time_base=%d/%d:frame_rate=%d/%d:colorspace=%d:range=%d," //
-        "%s%s,buffersink@sink",
+        "fps=%zu,%s%s,buffersink@sink",
         frame->width, frame->height, frame->format, time_base.num, time_base.den, rate.num, rate.den, frame->colorspace,
-        frame->color_range, rotation_filters_for(decoder->video_stream->codecpar), decoder->filters_text);
+        frame->color_range, decoder->frames_per_second, rotation_filters_for(decoder->video_stream->codecpar),
+        decoder->filters_text);
     if (length < 0 || (size_t)length >= sizeof(text)) return AVERROR(EINVAL);
 
     decoder->filter_graph = avfilter_graph_alloc();
@@ -330,17 +340,16 @@ static void pixels_to_signs(nk_u8_t const* here, nk_u8_t const* next, nk_i8_t* s
         signs[pixel] = (nk_i8_t)((next[pixel] > here[pixel]) - (next[pixel] < here[pixel]));
 }
 
-/** Takes one tall picture from the filters, and keeps the signs of every small one in it. */
-[[nodiscard]] static int append_filtered_pictures(video_decoder_t* decoder, picture_buffer_t* pictures) {
+/** Decodes until the next sampled frame, and keeps the signs of its picture, or of all its crops. */
+[[nodiscard]] static int read_next_pictures(video_decoder_t* decoder, picture_signs_t* signs) {
     AVFrame* const tiny = decoder->filtered_frame;
-    int const status = decoder->filter_graph
-                           ? av_buffersink_get_frame(
-                                 avfilter_graph_get_filter(decoder->filter_graph, "buffersink@sink"), tiny)
-                           : AVERROR(EAGAIN);
-    if (status == AVERROR(EAGAIN)) return send_frame_to_filters(decoder);
+    int status = 0;
+    do
+        status = decoder->filter_graph ? av_buffersink_get_frame(
+                                             avfilter_graph_get_filter(decoder->filter_graph, "buffersink@sink"), tiny)
+                                       : AVERROR(EAGAIN);
+    while (status == AVERROR(EAGAIN) && (status = send_frame_to_filters(decoder)) >= 0);
     if (status < 0) return status;
-    picture_signs_t* const signs = append_pictures(pictures, (size_t)tiny->height / picture_side_k);
-    if (!signs) return AVERROR(ENOMEM);
     for (size_t top = 0; top != (size_t)tiny->height; ++top) {
         nk_u8_t const* const pixels = tiny->data[0] + (ptrdiff_t)top * tiny->linesize[0];
         size_t const row = top % picture_side_k;
@@ -352,18 +361,6 @@ static void pixels_to_signs(nk_u8_t const* here, nk_u8_t const* next, nk_i8_t* s
     }
     av_frame_unref(tiny);
     return 0;
-}
-
-[[nodiscard]] static int read_pictures_of_file(video_decoder_t* decoder, char const* path, char const* filters,
-                                               picture_buffer_t* pictures) {
-    pictures->count = 0;
-    decoder->filters_text = filters;
-    int status = open_video_file(decoder, path);
-    while (status >= 0) status = append_filtered_pictures(decoder, pictures);
-    // Without a single frame there is nothing to compare, and no filters
-    if (status == AVERROR_EOF && decoder->filter_graph) status = 0;
-    close_video_file(decoder);
-    return status;
 }
 
 static void compose_video_path(tracing_session_t const* session, size_t video, char* path) {
@@ -390,7 +387,7 @@ static void compose_video_path(tracing_session_t const* session, size_t video, c
     for (char const* name = names; name; name = strchr(name, ','), name += name != nullptr) {
         char vendor[8];
         unsigned ordinal = 0;
-        if (*count == max_devices_k || sscanf(name, "%7[a-z]:%u", vendor, &ordinal) != 2)
+        if (*count == max_devices_k || sscanf(name, "%7[a-z]:%9u", vendor, &ordinal) != 2)
             return "Devices are named like cpu, or cuda:0,cuda:1";
         size_t device = 0;
         for (; device != available; ++device)
@@ -401,19 +398,26 @@ static void compose_video_path(tracing_session_t const* session, size_t video, c
     return nullptr;
 }
 
-[[nodiscard]] static failure_message_t open_picture_index(tracing_session_t* session, size_t capacity) {
+/** Opens an executor on CPU threads or GPUs, and an index next to it. */
+[[nodiscard]] static failure_message_t open_picture_index(tracing_session_t* session) {
     usearch_outcome_t outcome = {};
     int32_t devices[max_devices_k];
     usearch_vram_options_t vram = {.devices = devices};
-    if (strcmp(session->options.device_names, "cpu") == 0)
+    if (strcmp(session->options.device_names, "cpu") == 0) {
+        usearch_executor_for_ram(&(usearch_executor_for_ram_t) {.executor = &session->search_executor,
+                                                                .outcome = &outcome,
+                                                                .threads = session->threads_count});
+        if (outcome.message) return outcome.message;
         usearch_dense_init_ram(&(usearch_dense_init_ram_t) {.index = &session->picture_index,
                                                             .outcome = &outcome,
                                                             .metric = usearch_dense_metric_inner_k,
                                                             .quantization = usearch_scalar_i8_k,
                                                             .dimensions = signs_per_picture_k});
+    }
     else {
         failure_message_t const failure = find_gpu_devices(session->options.device_names, devices, &vram.devices_count);
         if (failure) return failure;
+        session->uses_gpus = true;
         usearch_executor_for_vram(
             &(usearch_executor_for_vram_t) {.executor = &session->search_executor, .outcome = &outcome, .vram = vram});
         if (outcome.message) return outcome.message;
@@ -425,200 +429,310 @@ static void compose_video_path(tracing_session_t const* session, size_t video, c
                                                               .vram = vram});
     }
     if (outcome.message) return outcome.message;
-    // Threads can't insert at once into an index that still grows
-    usearch_dense_reserve(&(usearch_dense_reserve_t) {.index = session->picture_index,
-                                                      .executor = session->search_executor,
-                                                      .outcome = &outcome,
-                                                      .capacity = capacity});
+    usearch_arena_init(&(usearch_arena_init_t) {.arena = &session->matches_arena,
+                                                .executor = session->search_executor,
+                                                .outcome = &outcome});
     return outcome.message;
 }
 
-static usearch_rows_view_t rows_view_of_pictures(picture_buffer_t const* pictures) {
-    return (usearch_rows_view_t) {pictures->rows, sizeof(picture_signs_t), signs_per_picture_k, usearch_scalar_i8_k};
+static usearch_rows_view_t rows_view_of_pictures(picture_signs_t const* pictures) {
+    return (usearch_rows_view_t) {pictures, sizeof(picture_signs_t), signs_per_picture_k, usearch_scalar_i8_k};
 }
 
-/** Tells if the call has to be repeated, as another thread was using the GPU. */
-static bool wait_if_index_is_busy(usearch_outcome_t const* outcome) {
-    return outcome->status == usearch_status_contended_k && usleep(100) == 0;
+/** Starts the pool in the background, until @c wait_for_both. */
+[[nodiscard]] static failure_message_t start_threads(tracing_session_t* session, fu_for_threads_t callback) {
+    if (fu_pool_unsafe_for_threads(session->thread_pool, callback, session, &session->started_work) != fu_success_k)
+        return no_threads_message_k;
+    if (session->uses_gpus) return nullptr;
+    // With one kind of processor there is nothing to overlap, so USearch waits for its turn on all cores
+    fu_pool_unsafe_join(session->thread_pool, session->started_work);
+    fu_pool_sleep(session->thread_pool, 0);
+    return session->first_failure;
 }
 
-/** Reads, packs and indexes one video, so that the next one can reuse its buffer. */
-static void index_video(fu_lambda_context_t context, size_t task, size_t thread, size_t) {
-    tracing_session_t* const session = context;
-    if (is_held_out_video(task) || session->first_failure) return;
-    thread_state_t* const state = session->thread_states + thread;
-    picture_buffer_t* const pictures = &state->pictures;
-    indexed_video_t* const video = session->indexed_videos + task;
-    char path[max_path_bytes_k];
-    compose_video_path(session, task, path);
-    int const status = read_pictures_of_file(&state->decoder, path, cropped_frame_filters_k, pictures);
-    if (status < 0) return record_failure(session, path, av_err2str(status));
-    if (pictures->count > video->pictures_count) return record_failure(session, path, "Longer than its header says");
-    video->pictures_count = pictures->count;
-
-    if (session->packed_videos) {
-        nk_status_t const packed = nk_dots_pack_i8_best(pictures->rows[0], video->pictures_count, signs_per_picture_k,
-                                                        sizeof(picture_signs_t),
-                                                        session->packed_videos + video->packed_offset, 0,
-                                                        video->pictures_count, session->cpu_capabilities, nullptr);
-        if (packed != nk_success_k) return record_failure(session, path, nk_status_name(packed));
-    }
-
-    uint32_t const number = (uint32_t)task;
-    usearch_key_t key = {};
-    memcpy(&key, &number, sizeof(number));
+/** Waits for the last work of the pool and of USearch, and puts their threads to sleep. */
+[[nodiscard]] static failure_message_t wait_for_both(tracing_session_t* session) {
     usearch_outcome_t outcome = {};
-    // Without a stride, all rows share the first key
-    do
+    usearch_executor_drain(&(usearch_executor_drain_t) {.executor = session->search_executor, .outcome = &outcome});
+    fu_pool_unsafe_join(session->thread_pool, session->started_work);
+    fu_pool_sleep(session->thread_pool, 0);
+    return outcome.message ?: session->first_failure;
+}
+
+/** Fills a batch with pictures, and leaves the last video open for the next one. */
+static void decode_videos(fu_lambda_context_t context, size_t thread, size_t) {
+    tracing_session_t* const session = context;
+    picture_batch_t* const batch = session->decoded_batch;
+    thread_state_t* const state = session->thread_states + thread;
+    video_decoder_t* const decoder = &state->decoder;
+    // Every thread adds one frame at most after it saw enough room for all threads
+    size_t const enough = pictures_per_batch_k - session->threads_count * pictures_per_frame_k;
+    while (batch->count <= enough && !session->first_failure) {
+        if (!decoder->container &&
+            (state->open_video = atomic_fetch_add(&session->next_video, 1)) >= session->videos_count)
+            return;
+        if (is_held_out_video(state->open_video)) continue;
+        char path[max_path_bytes_k];
+        compose_video_path(session, state->open_video, path);
+        decoder->filters_text = cropped_frame_filters_k;
+        picture_signs_t pictures[pictures_per_frame_k];
+        int status = decoder->container ? 0 : open_video_file(decoder, path);
+        if (status >= 0) status = read_next_pictures(decoder, pictures);
+        // Without a single frame there is nothing to index, and no filters
+        if (status == AVERROR_EOF && decoder->filter_graph) close_video_file(decoder);
+        else if (status < 0) record_failure(session, path, av_err2str(status));
+        if (status < 0) continue;
+        size_t const first = atomic_fetch_add(&batch->count, pictures_per_frame_k);
+        memcpy(batch->pictures[first], pictures, sizeof(pictures));
+        uint32_t const number = (uint32_t)state->open_video;
+        for (size_t picture = 0; picture != pictures_per_frame_k; ++picture)
+            memcpy(&batch->keys[first + picture], &number, sizeof(number));
+    }
+}
+
+[[nodiscard]] static failure_message_t start_decoding_videos(tracing_session_t* session, picture_batch_t* batch) {
+    session->decoded_batch = batch;
+    batch->count = 0;
+    return start_threads(session, decode_videos);
+}
+
+/** Indexes one batch of pictures, while the next one is decoded. */
+[[nodiscard]] static failure_message_t index_videos(tracing_session_t* session) {
+    picture_batch_t* const batches = session->batches;
+    usearch_outcome_t outcome = {};
+    // USearch's new threads spin until they first sleep, and would slow the decoders down
+    failure_message_t failure = wait_for_both(session);
+    failure = failure ?: start_decoding_videos(session, batches) ?: wait_for_both(session);
+    for (size_t turn = 0; !failure && batches[turn % 2].count; ++turn) {
+        failure = start_decoding_videos(session, batches + (turn + 1) % 2);
+        if (failure) break;
+        // On GPUs this may only return once done, but the decoders have already started
+        picture_batch_t const* const batch = batches + turn % 2;
         usearch_dense_insert(&(usearch_dense_insert_t) {.index = session->picture_index,
                                                         .executor = session->search_executor,
                                                         .outcome = &outcome,
-                                                        .count = video->pictures_count,
-                                                        .keys = {&key, 0},
-                                                        .vectors = rows_view_of_pictures(pictures)});
-    while (wait_if_index_is_busy(&outcome));
-    if (outcome.message) record_failure(session, path, outcome.message);
-}
-
-/** Repairs the graph on GPUs, which leave the many equal pictures of still scenes out of it. */
-[[nodiscard]] static failure_message_t refine_picture_index(tracing_session_t* session) {
-    usearch_outcome_t outcome = {};
-    for (size_t round = 0; session->search_executor && round != graph_refinements_k && !outcome.message; ++round)
+                                                        .completion = usearch_completion_deferred_k,
+                                                        .count = batch->count,
+                                                        .keys = {batch->keys, sizeof(usearch_key_t)},
+                                                        .vectors = rows_view_of_pictures(batch->pictures)});
+        failure = wait_for_both(session) ?: outcome.message;
+    }
+    for (size_t round = 0; session->uses_gpus && round != graph_refinements_k && !failure; ++round) {
         usearch_dense_refine(&(usearch_dense_refine_t) {.index = session->picture_index,
                                                         .executor = session->search_executor,
                                                         .outcome = &outcome});
-    return outcome.message;
+        failure = outcome.message;
+    }
+    return failure;
 }
 
-/** Sums the similarities of all frames of a clip to their nearest pictures in the same video. */
-[[nodiscard]] static failure_message_t match_clip_by_maxsim(tracing_session_t const* session,
-                                                            thread_state_t const* state, clip_match_t* match) {
-    usearch_outcome_t outcome = {};
-    usearch_matches_tape_view_t matches = {};
-    do
-        usearch_dense_maxsim(&(usearch_dense_maxsim_t) {.index = session->picture_index,
-                                                        .executor = session->search_executor,
-                                                        .outcome = &outcome,
-                                                        .count = 1,
-                                                        .queries = rows_view_of_pictures(&state->pictures),
-                                                        .rows_per_query = state->pictures.count,
-                                                        .matches = &matches,
-                                                        .arena = state->matches_arena,
-                                                        .wanted = 2,
-                                                        .expansion_factor = graph_expansion_k,
-                                                        .traversal = session->options.traversal});
-    while (wait_if_index_is_busy(&outcome));
-    if (outcome.message) return outcome.message;
-    size_t const best = matches.offsets[0], found = matches.offsets[1] - best;
+/** Reads one clip, and keeps an even selection of its frames. */
+[[nodiscard]] static int read_clip(tracing_session_t* session, thread_state_t* state, size_t clip, char const* path) {
+    size_t count = 0;
+    state->decoder.filters_text = whole_frame_filters_k;
+    int status = open_video_file(&state->decoder, path);
+    while (status >= 0 && (status = read_next_pictures(&state->decoder, state->clip_pictures + count)) >= 0)
+        if (++count == pictures_per_batch_k) {
+            record_failure(session, path, "Too many frames, so lower --frames-per-second");
+            break;
+        }
+    close_video_file(&state->decoder);
+    if (status != AVERROR_EOF || !count) return status;
+    size_t const room = session->options.frames_per_clip, frames = count < room ? count : room;
+    session->clip_matches[clip].frames_count = frames;
+    for (size_t frame = 0; frame != frames; ++frame)
+        memcpy(session->clip_pictures[clip * room + frame],
+               state->clip_pictures[count > room && frame ? frame * (count - 1) / (room - 1) : frame],
+               sizeof(picture_signs_t));
+    return 0;
+}
+
+static void decode_clips(fu_lambda_context_t context, size_t thread, size_t) {
+    tracing_session_t* const session = context;
+    tracing_options_t const* const options = &session->options;
+    for (size_t clip; (clip = atomic_fetch_add(&session->next_clip, 1)) < session->clips_end;) {
+        if (session->first_failure) return;
+        char path[max_path_bytes_k];
+        size_t const number = clip % session->clips_per_damage;
+        size_t const source = options->clip_path ? 0 : source_video_of_clip(number);
+        session->clip_matches[clip].expected_video = is_held_out_video(source) ? no_video_k : (uint32_t)source;
+        if (options->clip_path) snprintf(path, max_path_bytes_k, "%s", options->clip_path);
+        else
+            snprintf(path, max_path_bytes_k, "%s/%s/%s-%zu.mp4", options->clips_path,
+                     clip_damage_names_k[clip / session->clips_per_damage], session->video_files[source]->d_name,
+                     number % clips_per_video_k);
+        int const status = read_clip(session, session->thread_states + thread, clip, path);
+        if (status < 0) record_failure(session, path, av_err2str(status));
+    }
+}
+
+[[nodiscard]] static failure_message_t start_on_clips(tracing_session_t* session, size_t first, size_t count,
+                                                      fu_for_threads_t callback) {
+    session->next_clip = first;
+    session->clips_end = first + count;
+    return start_threads(session, callback);
+}
+
+/** Ends batches with a kind of damage on GPUs, as USearch compares padding to random videos. */
+static size_t count_clips_in_batch(tracing_session_t const* session, size_t first) {
+    if (first == session->clips_count) return 0;
+    size_t const group = session->uses_gpus ? session->clips_per_damage : session->clips_count;
+    size_t const left = group - first % group;
+    size_t const room = pictures_per_batch_k / session->options.frames_per_clip;
+    return left < room ? left : room;
+}
+
+/** Lays clips end to end, padded with zeros for GPUs, as those only take clips of one length. */
+static void gather_clips(tracing_session_t const* session, size_t first, size_t count, picture_batch_t* batch) {
+    clip_match_t const* const matches = session->clip_matches + first;
+    size_t padded = 0;
+    for (size_t clip = 0; session->uses_gpus && clip != count; ++clip)
+        if (matches[clip].frames_count > padded) padded = matches[clip].frames_count;
+    for (size_t clip = 0; clip != count; ++clip) {
+        size_t const frames = padded ? padded : matches[clip].frames_count, offset = batch->clip_offsets[clip];
+        memcpy(batch->pictures[offset], session->clip_pictures[(first + clip) * session->options.frames_per_clip],
+               frames * sizeof(picture_signs_t));
+        batch->clip_offsets[clip + 1] = offset + frames;
+    }
+}
+
+/** Trusts the video with the most similar pictures if it scored well above the runner-up. */
+[[nodiscard]] static failure_message_t pick_video_by_maxsim(usearch_matches_tape_view_t const* videos, size_t clip,
+                                                            clip_match_t* match) {
+    size_t const best = videos->offsets[clip], found = videos->offsets[clip + 1] - best;
     if (!found) return nothing_found_message_k;
-    double const second = found > 1 ? matches.scores[best + 1] : 0;
-    memcpy(&match->closest_video, &matches.keys[best], sizeof(match->closest_video));
-    match->traced_video = matches.scores[best] > min_score_lead_k * second ? match->closest_video : no_video_k;
+    double const second = found > 1 ? videos->scores[best + 1] : 0;
+    memcpy(&match->closest_video, &videos->keys[best], sizeof(match->closest_video));
+    match->traced_video = videos->scores[best] > min_score_lead_k * second ? match->closest_video : no_video_k;
     return nullptr;
 }
 
 /** Lets each frame of a clip vote for the video of its nearest indexed picture. */
-[[nodiscard]] static failure_message_t match_clip_by_votes(tracing_session_t const* session,
-                                                           thread_state_t const* state, clip_match_t* match) {
-    usearch_outcome_t outcome = {};
-    usearch_matches_view_t matches = {};
-    do
-        usearch_dense_search(&(usearch_dense_search_t) {.index = session->picture_index,
-                                                        .executor = session->search_executor,
-                                                        .outcome = &outcome,
-                                                        .count = state->pictures.count,
-                                                        .queries = rows_view_of_pictures(&state->pictures),
-                                                        .matches = &matches,
-                                                        .arena = state->matches_arena,
-                                                        .wanted = 1,
-                                                        .expansion_factor = graph_expansion_k,
-                                                        .traversal = session->options.traversal});
-    while (wait_if_index_is_busy(&outcome));
-    if (outcome.message) return outcome.message;
+[[nodiscard]] static failure_message_t pick_video_by_votes(usearch_matches_view_t const* pictures, size_t offset,
+                                                           clip_match_t* match) {
+    usearch_key_t const* const keys = pictures->keys + offset;
     size_t first = 0, second = 0;
-    for (size_t frame = 0; frame != state->pictures.count; ++frame) {
-        if (!matches.counts[frame]) continue;
-        usearch_key_t const* const key = &matches.keys[frame * matches.columns];
+    for (size_t frame = 0; frame != match->frames_count; ++frame) {
+        if (!pictures->counts[offset + frame]) return nothing_found_message_k;
         uint32_t video = 0;
-        memcpy(&video, key, sizeof(video));
+        memcpy(&video, &keys[frame], sizeof(video));
         if (first && video == match->closest_video) continue;
         // A clip has few frames, so counting them again needs no table of all videos
         size_t votes = 0;
-        for (size_t other = 0; other != state->pictures.count; ++other)
-            votes += matches.counts[other] && memcmp(key, &matches.keys[other * matches.columns], sizeof(*key)) == 0;
+        for (size_t other = 0; other != match->frames_count; ++other)
+            votes += memcmp(&keys[frame], &keys[other], sizeof(*keys)) == 0;
         // Equal votes go to the lower number, and not to the earlier frame
         if (votes > first || (votes == first && video < match->closest_video))
             second = first, first = votes, match->closest_video = video;
         else if (votes > second) second = votes;
     }
-    if (!first) return nothing_found_message_k;
     match->traced_video = (double)first > min_score_lead_k * (double)second ? match->closest_video : no_video_k;
     return nullptr;
 }
 
-/** Adds up the best products of every frame of a clip with one packed video. */
-[[nodiscard]] static nk_status_t score_video_exactly(tracing_session_t const* session, thread_state_t const* state,
-                                                     indexed_video_t const* video, int64_t* score) {
-    nk_i32_t* products = state->inner_products;
-    size_t const frames = state->pictures.count;
-    nk_status_t status = nk_dots_packed_i8_best(state->pictures.rows[0], session->packed_videos + video->packed_offset,
-                                                products, frames, video->pictures_count, signs_per_picture_k,
-                                                sizeof(picture_signs_t), video->pictures_count * sizeof(nk_i32_t),
-                                                nullptr, 0, session->cpu_capabilities, nullptr);
-    *score = 0;
-    for (size_t frame = 0; frame != frames && status == nk_success_k; ++frame, products += video->pictures_count) {
-        nk_i32_t least = 0, most = 0;
-        nk_size_t least_at = 0, most_at = 0;
-        status = nk_reduce_minmax_i32_best(products, video->pictures_count, sizeof(nk_i32_t), &least, &least_at, &most,
-                                           &most_at, session->cpu_capabilities, nullptr);
-        *score += most;
+/** Matches one batch of clips, while the next one is decoded. */
+[[nodiscard]] static failure_message_t trace_clips(tracing_session_t* session) {
+    picture_batch_t* const batch = session->batches;
+    usearch_outcome_t outcome = {};
+    usearch_matches_tape_view_t videos = {};
+    usearch_matches_view_t pictures = {};
+    size_t count = count_clips_in_batch(session, 0);
+    failure_message_t failure = start_on_clips(session, 0, count, decode_clips) ?: wait_for_both(session);
+    for (size_t first = 0; !failure && first != session->clips_count; first += count) {
+        count = count_clips_in_batch(session, first);
+        size_t const next = first + count;
+        gather_clips(session, first, count, batch);
+        failure = start_on_clips(session, next, count_clips_in_batch(session, next), decode_clips);
+        if (failure) break;
+        if (session->options.method == matching_method_votes_k)
+            usearch_dense_search(&(usearch_dense_search_t) {.index = session->picture_index,
+                                                            .executor = session->search_executor,
+                                                            .outcome = &outcome,
+                                                            .completion = usearch_completion_deferred_k,
+                                                            .count = batch->clip_offsets[count],
+                                                            .queries = rows_view_of_pictures(batch->pictures),
+                                                            .matches = &pictures,
+                                                            .arena = session->matches_arena,
+                                                            .wanted = 1,
+                                                            .expansion_factor = graph_expansion_k,
+                                                            .traversal = session->options.traversal});
+        else
+            usearch_dense_maxsim(&(usearch_dense_maxsim_t) {.index = session->picture_index,
+                                                            .executor = session->search_executor,
+                                                            .outcome = &outcome,
+                                                            .completion = usearch_completion_deferred_k,
+                                                            .count = count,
+                                                            .queries = rows_view_of_pictures(batch->pictures),
+                                                            .query_offsets = batch->clip_offsets,
+                                                            .matches = &videos,
+                                                            .arena = session->matches_arena,
+                                                            .wanted = 2,
+                                                            .expansion_factor = graph_expansion_k,
+                                                            .traversal = session->options.traversal});
+        failure = wait_for_both(session) ?: outcome.message;
+        for (size_t clip = 0; clip != count && !failure; ++clip)
+            failure = pictures.keys ? pick_video_by_votes(&pictures, batch->clip_offsets[clip],
+                                                          session->clip_matches + first + clip)
+                                    : pick_video_by_maxsim(&videos, clip, session->clip_matches + first + clip);
     }
-    return status;
+    return failure;
 }
 
-[[nodiscard]] static failure_message_t check_match_exactly(tracing_session_t const* session,
-                                                           thread_state_t const* state, clip_match_t* match) {
-    int64_t best = INT64_MIN;
-    for (size_t video = 0; video != session->videos_count; ++video) {
-        if (is_held_out_video(video)) continue;
-        int64_t score = 0;
-        nk_status_t const status = score_video_exactly(session, state, session->indexed_videos + video, &score);
-        if (status != nk_success_k) return nk_status_name(status);
-        if (score > best) best = score, match->closest_video_exactly = (uint32_t)video;
-    }
-    return nullptr;
-}
-
-/** Reads one clip, keeps an even selection of its frames, and finds its source. */
-static void trace_clip(fu_lambda_context_t context, size_t task, size_t thread, size_t) {
+/** Adds up the best products of every frame of a clip with the last video read from the index. */
+static void compare_clips_exactly(fu_lambda_context_t context, size_t thread, size_t) {
     tracing_session_t* const session = context;
-    if (session->first_failure) return;
-    tracing_options_t const* const options = &session->options;
-    thread_state_t* const state = session->thread_states + thread;
-    picture_buffer_t* const pictures = &state->pictures;
-    char path[max_path_bytes_k];
-    size_t const per_damage = session->clips_count / clip_damages_count_k;
-    size_t const source = options->clip_path ? 0 : source_video_of_clip(task % per_damage);
-    clip_match_t* const match = session->clip_matches + task;
-    match->expected_video = is_held_out_video(source) ? no_video_k : (uint32_t)source;
-    if (options->clip_path) snprintf(path, max_path_bytes_k, "%s", options->clip_path);
-    else
-        snprintf(path, max_path_bytes_k, "%s/%s/%s-%zu.mp4", options->clips_path,
-                 clip_damage_names_k[task / per_damage], session->video_files[source]->d_name,
-                 task % clips_per_video_k);
-    int const status = read_pictures_of_file(&state->decoder, path, whole_frame_filters_k, pictures);
-    if (status < 0) return record_failure(session, path, av_err2str(status));
+    thread_state_t const* const state = session->thread_states + thread;
+    usearch_rows_view_t const* const video = &session->checked_pictures;
+    for (size_t clip; (clip = atomic_fetch_add(&session->next_clip, 1)) < session->clips_end;) {
+        clip_match_t* const match = session->clip_matches + clip;
+        size_t const frames = match->frames_count;
+        nk_i32_t *const best = state->inner_products, *const products = best + frames;
+        for (size_t frame = 0; frame != frames; ++frame) best[frame] = INT32_MIN;
+        nk_status_t status = nk_dots_pack_i8_best(session->clip_pictures[clip * session->options.frames_per_clip],
+                                                  frames, signs_per_picture_k, sizeof(picture_signs_t),
+                                                  state->packed_clip, 0, frames, session->cpu_capabilities, nullptr);
+        for (size_t first = 0; first < session->checked_count && status == nk_success_k;
+             first += pictures_per_product_k) {
+            size_t const left = session->checked_count - first;
+            size_t const count = left < pictures_per_product_k ? left : pictures_per_product_k;
+            status = nk_dots_packed_i8_best((nk_i8_t const*)video->data + first * video->stride, state->packed_clip,
+                                            products, count, frames, signs_per_picture_k, video->stride,
+                                            frames * sizeof(nk_i32_t), nullptr, 0, session->cpu_capabilities, nullptr);
+            for (size_t product = 0; product != count * frames; ++product)
+                if (products[product] > best[product % frames]) best[product % frames] = products[product];
+        }
+        if (status != nk_success_k) return record_failure(session, "NumKong", nk_status_name(status));
+        int64_t score = 0;
+        for (size_t frame = 0; frame != frames; ++frame) score += best[frame];
+        if (score > match->exact_score)
+            match->exact_score = score, match->closest_video_exactly = session->checked_video;
+    }
+}
 
-    size_t const count = pictures->count, most = options->max_clip_frames;
-    for (size_t frame = 1; count > most && frame < most; ++frame)
-        memmove(pictures->rows[frame], pictures->rows[frame * (count - 1) / (most - 1)], sizeof(picture_signs_t));
-    if (count > most) pictures->count = most;
-
-    failure_message_t failure = options->method == matching_method_votes_k
-                                    ? match_clip_by_votes(session, state, match)
-                                    : match_clip_by_maxsim(session, state, match);
-    if (!failure && session->packed_videos) failure = check_match_exactly(session, state, match);
-    if (failure) record_failure(session, path, failure);
+/** Reads the videos back from the index, one by one, and compares all clips to each. */
+[[nodiscard]] static failure_message_t check_matches_exactly(tracing_session_t* session) {
+    failure_message_t failure = nullptr;
+    for (size_t clip = 0; clip != session->clips_count; ++clip) session->clip_matches[clip].exact_score = INT64_MIN;
+    for (size_t video = 0; video != session->videos_count && !failure; ++video) {
+        if (is_held_out_video(video)) continue;
+        usearch_outcome_t outcome = {};
+        usearch_key_t key = {};
+        session->checked_video = (uint32_t)video;
+        memcpy(&key, &session->checked_video, sizeof(session->checked_video));
+        usearch_dense_get(&(usearch_dense_get_t) {.index = session->picture_index,
+                                                  .executor = session->search_executor,
+                                                  .outcome = &outcome,
+                                                  .completion = usearch_completion_deferred_k,
+                                                  .key = key,
+                                                  .vectors = &session->checked_pictures,
+                                                  .written = &session->checked_count,
+                                                  .arena = session->matches_arena,
+                                                  .outputs_scalar = usearch_scalar_i8_k});
+        failure = wait_for_both(session) ?: outcome.message;
+        failure = failure ?: start_on_clips(session, 0, session->clips_count, compare_clips_exactly);
+        failure = failure ?: wait_for_both(session);
+    }
+    return failure;
 }
 
 static int is_video_file(struct dirent const* entry) {
@@ -635,12 +749,13 @@ static int is_video_file(struct dirent const* entry) {
         char* const name = session->video_files[video]->d_name;
         name[strlen(name) - 5] = '\0';
     }
-    while (source_video_of_clip(session->clips_count) < count) ++session->clips_count;
-    session->clips_count = session->options.clip_path ? 1 : session->clips_count * clip_damages_count_k;
+    while (source_video_of_clip(session->clips_per_damage) < count) ++session->clips_per_damage;
+    session->clips_count = session->clips_per_damage * clip_damages_count_k;
+    if (session->options.clip_path) session->clips_count = session->clips_per_damage = 1;
     if (!session->clips_count) return "Too few videos to score";
-    session->indexed_videos = calloc(count, sizeof(indexed_video_t));
     session->clip_matches = calloc(session->clips_count, sizeof(clip_match_t));
-    return session->indexed_videos && session->clip_matches ? nullptr : out_of_memory_message_k;
+    session->clip_pictures = calloc(session->options.frames_per_clip, session->clips_count * sizeof(picture_signs_t));
+    return session->clip_matches && session->clip_pictures ? nullptr : out_of_memory_message_k;
 }
 
 static void configure_thread(fu_lambda_context_t context, size_t, size_t) {
@@ -659,7 +774,7 @@ static void configure_thread(fu_lambda_context_t context, size_t, size_t) {
     session->thread_states = calloc(session->threads_count, sizeof(thread_state_t));
     if (!session->thread_states) return out_of_memory_message_k;
     if (fu_pool_new("clips", fu_capabilities_all_k, &session->thread_pool) != fu_success_k ||
-        fu_pool_spawn(session->topology, session->thread_pool, session->threads_count, fu_caller_inclusive_k) !=
+        fu_pool_spawn(session->topology, session->thread_pool, session->threads_count, fu_caller_exclusive_k) !=
             fu_success_k ||
         fu_pool_for_threads(session->thread_pool, configure_thread, session) != fu_success_k)
         return no_threads_message_k;
@@ -670,84 +785,51 @@ static size_t round_up_to_alignment(size_t bytes) {
     return (bytes + nk_default_alignment_k - 1) / nk_default_alignment_k * nk_default_alignment_k;
 }
 
-/** Allocates the index and all buffers once, as large as the headers of the videos ask for. */
 [[nodiscard]] static failure_message_t reserve_memory(tracing_session_t* session) {
-    size_t pictures = 0, max_pictures_per_video = 0, packed_bytes = 0;
-    for (size_t task = 0; task != session->videos_count; ++task) {
-        if (is_held_out_video(task)) continue;
-        char path[max_path_bytes_k];
-        compose_video_path(session, task, path);
-        [[gnu::cleanup(avformat_close_input)]] AVFormatContext* container = nullptr;
-        int const status = avformat_open_input(&container, path, nullptr, nullptr);
-        if (status < 0) return record_failure(session, path, av_err2str(status)), session->first_failure;
-        // Most memory stays untouched, so a video of unknown length can get an hour
-        int64_t const seconds = container->duration > 0 ? container->duration / AV_TIME_BASE + 1 : 3600;
-        indexed_video_t* const video = session->indexed_videos + task;
-        video->pictures_count = ((size_t)seconds * 4 + 1) * pictures_per_frame_k;
-        video->packed_offset = packed_bytes;
-        nk_size_t bytes = 0;
-        nk_status_t const sized = nk_dots_pack_size_i8_best(video->pictures_count, signs_per_picture_k,
-                                                            session->cpu_capabilities, &bytes);
-        if (sized != nk_success_k) return nk_status_name(sized);
-        packed_bytes += round_up_to_alignment(bytes);
-        pictures += video->pictures_count;
-        if (video->pictures_count > max_pictures_per_video) max_pictures_per_video = video->pictures_count;
-    }
-
-    failure_message_t const failure = open_picture_index(session, pictures);
-    if (failure) return failure;
-    size_t products = 0, bytes = 0;
-    if (!session->options.clip_path) {
-        if (ckd_mul(&products, max_pictures_per_video, session->options.max_clip_frames) ||
-            ckd_mul(&bytes, products, session->threads_count * sizeof(nk_i32_t)) ||
-            ckd_add(&bytes, bytes, packed_bytes + nk_default_alignment_k))
-            return out_of_memory_message_k;
-        session->packed_videos = aligned_alloc(nk_default_alignment_k, round_up_to_alignment(bytes));
-        if (!session->packed_videos) return out_of_memory_message_k;
-    }
-    usearch_outcome_t outcome = {};
-    for (size_t thread = 0; thread != session->threads_count && !outcome.message; ++thread) {
+    size_t const frames = session->options.frames_per_clip;
+    nk_size_t packed_bytes = 0;
+    nk_status_t const sized = nk_dots_pack_size_i8_best(frames, signs_per_picture_k, session->cpu_capabilities,
+                                                        &packed_bytes);
+    if (sized != nk_success_k) return nk_status_name(sized);
+    packed_bytes = round_up_to_alignment(packed_bytes);
+    size_t const bytes = packed_bytes + (pictures_per_product_k + 1) * frames * sizeof(nk_i32_t);
+    session->batches = calloc(2, sizeof(picture_batch_t));
+    if (!session->batches) return out_of_memory_message_k;
+    for (size_t thread = 0; thread != session->threads_count; ++thread) {
         thread_state_t* const state = session->thread_states + thread;
-        state->decoder = (video_decoder_t) {.packet = av_packet_alloc(),
+        state->decoder = (video_decoder_t) {.frames_per_second = session->options.frames_per_second,
+                                            .packet = av_packet_alloc(),
                                             .decoded_frame = av_frame_alloc(),
                                             .filtered_frame = av_frame_alloc()};
-        if (session->packed_videos)
-            state->inner_products = (nk_i32_t*)(session->packed_videos + packed_bytes) + thread * products;
+        state->packed_clip = aligned_alloc(nk_default_alignment_k, round_up_to_alignment(bytes));
         if (!state->decoder.packet || !state->decoder.decoded_frame || !state->decoder.filtered_frame ||
-            !append_pictures(&state->pictures, max_pictures_per_video))
+            !state->packed_clip)
             return out_of_memory_message_k;
-        usearch_arena_init(&(usearch_arena_init_t) {.arena = &state->matches_arena,
-                                                    .executor = session->search_executor,
-                                                    .outcome = &outcome});
+        state->inner_products = (void*)(state->packed_clip + packed_bytes);
     }
-    return outcome.message;
+    return nullptr;
 }
 
 static void close_tracing_session(tracing_session_t* session) {
     for (size_t thread = 0; session->thread_states && thread != session->threads_count; ++thread) {
         thread_state_t* const state = session->thread_states + thread;
-        usearch_arena_free(state->matches_arena);
+        close_video_file(&state->decoder);
         av_packet_free(&state->decoder.packet);
         av_frame_free(&state->decoder.decoded_frame);
         av_frame_free(&state->decoder.filtered_frame);
-        free(state->pictures.rows);
+        free(state->packed_clip);
     }
+    usearch_arena_free(session->matches_arena);
     usearch_dense_free(session->picture_index);
     usearch_executor_free(session->search_executor);
     fu_pool_delete(session->thread_pool);
     fu_topology_delete(session->topology);
     for (size_t video = 0; video != session->videos_count; ++video) free(session->video_files[video]);
     free(session->video_files);
-    free(session->indexed_videos);
     free(session->clip_matches);
+    free(session->clip_pictures);
     free(session->thread_states);
-    free(session->packed_videos);
-}
-
-[[nodiscard]] static failure_message_t run_on_all_threads(tracing_session_t* session, size_t count,
-                                                          fu_for_task_t task) {
-    if (fu_pool_for_n_dynamic(session->thread_pool, count, task, session) != fu_success_k) return no_threads_message_k;
-    return session->first_failure;
+    free(session->batches);
 }
 
 static void print_results(tracing_session_t const* session) {
@@ -760,7 +842,7 @@ static void print_results(tracing_session_t const* session) {
     size_t agreed = 0;
     for (size_t damage = 0; damage != clip_damages_count_k; ++damage) {
         double known = 0, unknown = 0, first = 0, traced = 0, alarms = 0;
-        for (size_t clip = 0; clip != session->clips_count / clip_damages_count_k; ++clip, ++match) {
+        for (size_t clip = 0; clip != session->clips_per_damage; ++clip, ++match) {
             bool const is_known = match->expected_video != no_video_k;
             known += is_known, unknown += !is_known;
             first += match->closest_video == match->expected_video;
@@ -776,61 +858,76 @@ static void print_results(tracing_session_t const* session) {
 }
 
 [[nodiscard]] static failure_message_t run_tracing(tracing_session_t* session) {
-    failure_message_t failure = list_video_files(session) ?: open_thread_pool(session) ?: reserve_memory(session);
-    failure = failure ?: run_on_all_threads(session, session->videos_count, index_video);
-    failure = failure ?: refine_picture_index(session);
-    return failure ?: run_on_all_threads(session, session->clips_count, trace_clip);
+    if (session->options.frames_per_clip > pictures_per_batch_k)
+        return "One clip would not fit in a batch, so lower --frames-per-clip";
+    failure_message_t failure = list_video_files(session) ?: open_thread_pool(session) ?: open_picture_index(session);
+    failure = failure ?: reserve_memory(session) ?: index_videos(session) ?: trace_clips(session);
+    if (failure || session->options.clip_path) return failure;
+    return check_matches_exactly(session);
 }
 
 static char const usage_text_k[] =
-    "Find sources of video clips\n\n"                                                      //
-    "  --videos PATH          directory with the videos (default: videos)\n"               //
-    "  --clips PATH           directory with the damaged clips (default: clips)\n"         //
-    "  --clip PATH            video file to trace, instead of scoring the damaged clips\n" //
-    "  --clip-frames COUNT    most frames of a clip to compare (default: 100)\n"           //
-    "  --method maxsim|votes  how frames agree on a video (default: maxsim)\n"             //
-    "  --traversal walk|scan  follow the graph, or compare everything (default: walk)\n"   //
-    "  --devices NAMES        cpu, or GPUs like cuda:0,cuda:1 or metal:0 (default: cpu)\n" //
-    "  --threads COUNT        CPU threads, or 0 for all cores (default: 0)\n";
+    "Find sources of video clips\n\n"                                                          //
+    "  --videos PATH              directory with the videos (default: videos)\n"               //
+    "  --clips PATH               directory with the damaged clips (default: clips)\n"         //
+    "  --clip PATH                video file to trace, instead of scoring the damaged clips\n" //
+    "  --frames-per-second COUNT  frames to sample from videos and clips (default: 4)\n"       //
+    "  --frames-per-clip COUNT    most frames of a clip to compare (default: 100)\n"           //
+    "  --method maxsim|votes      how frames agree on a video (default: maxsim)\n"             //
+    "  --traversal walk|scan      follow the graph, or compare everything (default: walk)\n"   //
+    "  --devices NAMES            cpu, or GPUs like cuda:0,cuda:1 or metal:0 (default: cpu)\n" //
+    "  --threads COUNT            CPU threads, or 0 for all cores (default: 0)\n";
 
-[[nodiscard]] static bool parse_whole_number(char const* text, size_t* count) {
+[[nodiscard]] static failure_message_t parse_positive_number(char const* text, size_t* count) {
     char* end = nullptr;
     *count = strtoul(text, &end, 10);
-    return *text >= '0' && *text <= '9' && *end == '\0';
+    return *text >= '0' && *text <= '9' && !*end && *count ? nullptr : "needs a whole number above zero";
 }
 
-[[nodiscard]] static bool parse_option(tracing_options_t* options, int flag, char const* value) {
+[[nodiscard]] static failure_message_t parse_option(tracing_options_t* options, int flag, char const* value) {
     switch (flag) {
-    case 'v': options->videos_path = value; return true;
-    case 's': options->clips_path = value; return true;
-    case 'c': options->clip_path = value; return true;
-    case 'd': options->device_names = value; return true;
-    case 'f': return parse_whole_number(value, &options->max_clip_frames) && options->max_clip_frames;
-    case 't': return parse_whole_number(value, &options->threads_count);
+    case 'v': options->videos_path = value; return nullptr;
+    case 's': options->clips_path = value; return nullptr;
+    case 'c': options->clip_path = value; return nullptr;
+    case 'd': options->device_names = value; return nullptr;
+    case 'r': return parse_positive_number(value, &options->frames_per_second);
+    case 'f': return parse_positive_number(value, &options->frames_per_clip);
+    case 't': return strcmp(value, "0") ? parse_positive_number(value, &options->threads_count) : nullptr;
     case 'm':
         options->method = strcmp(value, "votes") == 0 ? matching_method_votes_k : matching_method_maxsim_k;
-        return options->method == matching_method_votes_k || strcmp(value, "maxsim") == 0;
-    case 'r':
+        return options->method == matching_method_votes_k || !strcmp(value, "maxsim") ? nullptr : "is maxsim or votes";
+    default:
         return usearch_traversal_from_name((usearch_bytes_view_t) {(usearch_byte_t const*)value, strlen(value)},
-                                           &options->traversal) == usearch_status_success_k;
-    default: return false;
+                                           &options->traversal) == usearch_status_success_k
+                   ? nullptr
+                   : "is walk or scan";
     }
 }
 
 int main(int argc, char** argv) {
     static struct option const flags[] = {
-        {"videos", required_argument, nullptr, 'v'},  {"clips", required_argument, nullptr, 's'},
-        {"clip", required_argument, nullptr, 'c'},    {"clip-frames", required_argument, nullptr, 'f'},
-        {"method", required_argument, nullptr, 'm'},  {"traversal", required_argument, nullptr, 'r'},
-        {"devices", required_argument, nullptr, 'd'}, {"threads", required_argument, nullptr, 't'},
-        {"help", no_argument, nullptr, 'h'},          {},
+        {"videos", required_argument, nullptr, 'v'},
+        {"clips", required_argument, nullptr, 's'},
+        {"clip", required_argument, nullptr, 'c'},
+        {"frames-per-second", required_argument, nullptr, 'r'},
+        {"frames-per-clip", required_argument, nullptr, 'f'},
+        {"method", required_argument, nullptr, 'm'},
+        {"traversal", required_argument, nullptr, 'w'},
+        {"devices", required_argument, nullptr, 'd'},
+        {"threads", required_argument, nullptr, 't'},
+        {"help", no_argument, nullptr, 'h'},
+        {},
     };
-    [[gnu::cleanup(close_tracing_session)]] tracing_session_t session = {
-        .options = {.videos_path = "videos", .clips_path = "clips", .device_names = "cpu", .max_clip_frames = 100}};
-    for (int flag = 0; (flag = getopt_long(argc, argv, "", flags, nullptr)) != -1;) {
-        if (parse_option(&session.options, flag, optarg)) continue;
-        fputs(usage_text_k, flag == 'h' ? stdout : stderr);
-        return flag == 'h' ? EXIT_SUCCESS : EXIT_FAILURE;
+    [[gnu::cleanup(close_tracing_session)]] tracing_session_t session = {.options = {.videos_path = "videos",
+                                                                                     .clips_path = "clips",
+                                                                                     .device_names = "cpu",
+                                                                                     .frames_per_second = 4,
+                                                                                     .frames_per_clip = 100}};
+    for (int flag = 0, name = 0; (flag = getopt_long(argc, argv, "", flags, &name)) != -1;) {
+        if (flag == 'h') return fputs(usage_text_k, stdout), EXIT_SUCCESS;
+        if (flag == '?') return fputs(usage_text_k, stderr), EXIT_FAILURE;
+        failure_message_t const failure = parse_option(&session.options, flag, optarg);
+        if (failure) return fprintf(stderr, "--%s %s, not %s\n", flags[name].name, failure, optarg), EXIT_FAILURE;
     }
     av_log_set_level(AV_LOG_QUIET);
     failure_message_t const failure = run_tracing(&session);
