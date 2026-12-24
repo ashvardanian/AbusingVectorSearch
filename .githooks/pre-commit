@@ -1,0 +1,3 @@
+#!/bin/sh
+# Judges the staged lines against the rules in `project.star`, once enabled by: git config core.hooksPath .githooks
+exec starlark-hooks "$0" "$@"
