@@ -8,7 +8,7 @@ Pick what the faces are compared by, to see what a neural network adds:
 Each library does one step:
 
 - OpenCV finds the face and those 5 landmarks with YuNet, turns the face upright, and embeds it with SFace.
-- USearch keeps one `bf16` vector per enrolled photo, with the person as the key, and finds the nearest one.
+- USearch keeps one `f16` vector per enrolled photo, with the person as the key, and finds the nearest one.
 - NumKong compares the official pairs by the same angle, whatever the length of their vectors.
 - NumPy picks the distance beyond which even the nearest person is a stranger, and counts the mistakes.
 
@@ -171,7 +171,7 @@ def score_identification(
 
     executor = Executor.for_ram(threads=threads) if device == "cpu" else Executor.for_vram()
     make_index = {"cpu": DenseIndex.init_ram, "metal": DenseIndex.init_vram}[device]
-    index = make_index(DIMENSIONS[features], METRICS[features], Scalar.BF16).on(executor)
+    index = make_index(DIMENSIONS[features], METRICS[features], Scalar.F16).on(executor)
     index.insert(album.people[enrolled], album.vectors[enrolled])
 
     def identify(photos: NDArray[np.int64]) -> tuple[NDArray[np.int64], NDArray[np.float64]]:

@@ -23,7 +23,7 @@ What it adds is a way to say "nobody".
   YuNet finds the face and 5 landmarks on it: the eyes, the tip of the nose and the corners of the mouth.
   Those landmarks are only used to turn and scale the face into a standard position.
   SFace then describes the aligned face with 128 numbers, called an embedding, trained to be similar for photos of one person.
-- __USearch__ stores one embedding per enrolled photo in 16-bit `bf16` numbers, with the person as the key.
+- __USearch__ stores one embedding per enrolled photo in 16-bit `f16` numbers, with the person as the key.
   It compares a new face to every enrolled one by default, as a wrong name may cost more than a slow answer.
   With `--traversal walk` it follows a graph of similar faces instead, and visits only a few of them.
 - __NumKong__ measures the angle between the two faces of every official test pair.
@@ -51,7 +51,7 @@ People with one photo play the strangers, and everyone else is looked up by thei
 | Known people ranked first         |    97.74% |        98.75% |     0.30% |
 | Known people ranked and accepted  |    94.35% |        96.37% |     0.00% |
 | Known people given a wrong name   |     0.54% |         0.30% |     1.07% |
-| Strangers accepted as somebody    |     1.92% |         2.21% |     1.38% |
+| Strangers accepted as somebody    |     1.92% |         2.21% |     1.23% |
 
 - __Wrong names__ are rare, as most people it isn't sure about are turned away as strangers.
 - __Strangers__ still slip through more often than the threshold aims for.
@@ -73,7 +73,10 @@ That stayed true with all 13,233 photos enrolled, on 4 threads or the GPU of a b
 | USearch v3 exact scan |  72 ms |  99.7% |
 | USearch v3 on Metal   |  21 ms |  94.1% |
 
-The scan isn't perfect either, as it compares `bf16` numbers, while the reference uses `f32`.
+> Measured outside the demo in `bf16`, with the photos enrolled in random order.
+
+The demo stores `f16` instead, which takes the same space and misses even fewer of them when scanning.
+Shuffle photos before loading many at once on the GPU, as enrolling them person by person made it miss far more.
 The graph is meant for larger galleries, which weren't measured here.
 
 These photos show public figures, mostly well lit and facing the camera, so expect more mistakes elsewhere.

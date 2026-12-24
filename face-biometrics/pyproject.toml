@@ -24,7 +24,7 @@ usearch = { git = "https://github.com/unum-cloud/USearch", rev = "1f1b957281b13b
 
 [tool.uv.extra-build-variables]
 numkong = { NUMKONG_FAMILIES = "dot;spatial", NUMKONG_DTYPES = "f32" }
-usearch = { USEARCH_DENSE_DTYPES = "bf16" }
+usearch = { USEARCH_DENSE_DTYPES = "f16" }
 
 [tool.pyright]
 typeCheckingMode = "standard"
