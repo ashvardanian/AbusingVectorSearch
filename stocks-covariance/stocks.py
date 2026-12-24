@@ -20,10 +20,10 @@ Stocks that move on the same day keep much of their correlation, while those tha
 
 Funds are left out, as a fund holding Apple tracks Apple by design, and similar funds would inflate the score.
 
-Expects a `stocks` directory with one CSV of prices per ticker, and `equities.bz2` with an industry per ticker:
+Expects a `stocks` directory with one CSV of prices per ticker, and `equities.csv` with an industry per ticker:
 
 - https://www.kaggle.com/datasets/jacksoncrow/stock-market-dataset
-- https://github.com/JerBouma/FinanceDatabase/raw/main/compression/equities.bz2
+- https://github.com/JerBouma/FinanceDatabase/raw/main/compression/equities.bz2, unpacked with `bunzip2`
 
 To walk the graph on an Apple GPU, build USearch with its Metal kernels:
 
@@ -68,6 +68,12 @@ COLUMNS = 7
 CALENDAR_TICKER = "AAPL"
 """Company whose trading days all others must share."""
 
+FUND_NAME = r"\bFunds?\b"
+"""Names of funds, which hold other companies."""
+
+FUND_SUMMARY = r"\bis an? [^.]*(?:[Cc]losed?[- ][Ee]nd|[Mm]utual [Ff]und)"
+"""Summaries of funds, like "is a closed-end management investment company"."""
+
 NEIGHBORS = 10
 """Number of matches scored per ticker."""
 
@@ -93,13 +99,21 @@ class Market:
     prices: NDArray[np.float32]
 
 
+def count_matches(texts: pd.Series, pattern: str) -> NDArray[np.uintp]:
+    """Count the matches of a pattern in every text."""
+    counts = np.empty(len(texts), dtype=np.uintp)
+    sz.RegexEngine(sz.Strings([pattern])).counts(sz.Strings(texts.tolist()), counts)
+    return counts
+
+
 def load_companies(equities: Path, stocks: Path) -> pd.Series:
     """Read the industry of every company with prices, leaving out funds and unlabeled securities."""
+    if equities.suffix == ".bz2":
+        raise ValueError(f"Unpack the table first: bunzip2 -c {equities} > equities.csv")
     columns = ["symbol", "name", "summary", "industry"]
     table = pd.read_csv(equities, usecols=columns, index_col="symbol", keep_default_na=False)
     table = table.loc[table.index.isin([path.stem for path in stocks.glob("*.csv")])].sort_index()
-    is_fund = table["name"].str.contains(r"\bFunds?\b")
-    is_fund |= table["summary"].str.contains(r"\bis an? [^.]{0,40}(?:closed?[- ]end|mutual fund)", case=False)
+    is_fund = count_matches(table["name"], FUND_NAME) + count_matches(table["summary"], FUND_SUMMARY) > 0
     table = table.loc[~is_fund & table["industry"].ne("")]
     return pd.Series(pd.factorize(table["industry"])[0], index=table.index)
 
@@ -339,7 +353,7 @@ def main(stocks: Path, equities: Path, device: Device) -> None:
 if __name__ == "__main__":
     parser = ArgumentParser(description="Expose twin holdings", formatter_class=ArgumentDefaultsHelpFormatter)
     parser.add_argument("--stocks", type=Path, default=Path("stocks"), help="directory with a CSV of prices per ticker")
-    parser.add_argument("--equities", type=Path, default=Path("equities.bz2"), help="table with industries of tickers")
+    parser.add_argument("--equities", type=Path, default=Path("equities.csv"), help="table with industries of tickers")
     parser.add_argument("--device", choices=get_args(Device), default="cpu", help="where USearch runs")
     with suppress(EOFError, KeyboardInterrupt):
         main(**vars(parser.parse_args()))

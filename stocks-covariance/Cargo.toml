@@ -1,0 +1,28 @@
+[package]
+name = "stocks-covariance"
+version = "3.0.0"
+description = "Abusing Vector Search for exposing the fake diversity in your portfolio"
+authors = ["Ash Vardanian"]
+homepage = "https://ashvardanian.com/posts/abusing-vector-search/"
+repository = "https://github.com/ashvardanian/AbusingVectorSearch"
+readme = "README.md"
+license = "Apache-2.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[[bin]]
+name = "stocks"
+path = "stocks.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "27c08e7e2ec63025e30452a573ce3b022955f67b" }
+memmap2 = "0.9"
+numkong = { version = "8.0.0-rc.1", features = ["std"], git = "https://github.com/ashvardanian/NumKong", rev = "bf8e5a69e8fdb1ea20bea1ac924833be1bbe253e" }
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "b5bc7824a3d7bc997c4aaf16930657fea5d06918" }
+usearch = { version = "3.0.0-rc.1", git = "https://github.com/unum-cloud/USearch", rev = "1f1b957281b13b7859bf2ea44f55a82ef25f9586" }
+
+[lints.rust]
+warnings = "deny"

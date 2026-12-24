@@ -58,7 +58,7 @@ This is how often the 10 closest companies do:
 | Correlation without the market |         26.9% |           100.0% |
 | Ranks without the market       |         37.4% |           100.0% |
 
-> 4,017 companies over 256 trading days, up to April 1, 2020.
+> 4,015 companies over 256 trading days, up to April 1, 2020.
 > "Found by USearch" is the share of the exact 10 closest companies that the graph walk also returns.
 
 - __Raw prices fail.__
@@ -110,14 +110,15 @@ You need [uv](https://docs.astral.sh/uv/), CMake 4.3 and a C++23 compiler, as al
 Two datasets go next to the script:
 
 - [Stock Market Dataset](https://www.kaggle.com/datasets/jacksoncrow/stock-market-dataset), public domain under CC0, a 548 MB archive with a `stocks` folder.
-- [FinanceDatabase](https://github.com/JerBouma/FinanceDatabase), MIT, a 19 MB table of names and industries in `equities.bz2`.
+- [FinanceDatabase](https://github.com/JerBouma/FinanceDatabase), MIT, a 19 MB table of names and industries, which unpacks into a 111 MB `equities.csv`.
 
-Download both, then type a few tickers when asked:
+Download and unpack both, then type a few tickers when asked:
 
 ```sh
 curl -L -o stocks.zip https://www.kaggle.com/api/v1/datasets/download/jacksoncrow/stock-market-dataset
 unzip -q stocks.zip "stocks/*"
 curl -L -O https://github.com/JerBouma/FinanceDatabase/raw/main/compression/equities.bz2
+bunzip2 -c equities.bz2 > equities.csv
 uv run stocks.py
 ```
 
@@ -126,5 +127,20 @@ On a Mac, the graph can also live on the GPU, which finds nearly all of the exac
 ```sh
 uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all stocks.py --device metal
 ```
+
+The Rust version prints the same tables, needs Rust 1.100, and builds in a few minutes:
+
+```sh
+cargo run --release
+```
+
+It uses the same three libraries, and reads the same files:
+
+| Whole program |   Time | CPU time | Peak memory |
+| :------------ | -----: | -------: | ----------: |
+| Python        |  4.6 s |   13.2 s |      237 MB |
+| Rust          |  1.5 s |   11.0 s |      118 MB |
+
+> Medians of three alternating runs on a busy Apple M5 Pro.
 
 Read more in the [article](https://ashvardanian.com/posts/abusing-vector-search/) and about [USearch](https://www.unum.cloud/engines/usearch).
