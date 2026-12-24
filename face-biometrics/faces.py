@@ -9,6 +9,7 @@ Each library does one step:
 
 - OpenCV finds the face and those 5 landmarks with YuNet, turns the face upright, and embeds it with SFace.
 - USearch keeps one `bf16` vector per enrolled photo, with the person as the key, and finds the nearest one.
+- NumKong compares the official pairs by the same angle, whatever the length of their vectors.
 - NumPy picks the distance beyond which even the nearest person is a stranger, and counts the mistakes.
 
 Scored on Labeled Faces in the Wild, where people with a single photo are strangers, never enrolled.
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple, get_args
 
 import cv2
+import numkong as nk
 import numpy as np
 from numpy.typing import NDArray
 from usearch import DenseIndex, DenseMetric, Executor, Scalar, Traversal
@@ -69,7 +71,7 @@ FOLDS = 10
 
 
 class Album(NamedTuple):
-    """Photos ordered by person, described by one unit vector each."""
+    """Photos ordered by person, described by one vector each."""
 
     folders: NDArray[np.str_]
     """Names of the folders, one per person."""
@@ -82,13 +84,12 @@ class Album(NamedTuple):
 
 
 def describe(faces: NDArray, image: NDArray, recognizer: cv2.FaceRecognizerSF, features: Features) -> NDArray:
-    """Describe the most central face by a unit vector, as people in the background may be larger."""
+    """Describe the most central face by one vector, as people in the background may be larger."""
     height, width = image.shape[:2]
     offsets = faces[:, :2] + faces[:, 2:4] / 2 - (width / 2, height / 2)
     face = faces[np.linalg.norm(offsets, axis=1).argmin()]
     if features == "embedding":
-        vector = recognizer.feature(recognizer.alignCrop(image, face))[0]
-        return vector / np.linalg.norm(vector)
+        return recognizer.feature(recognizer.alignCrop(image, face))[0]
 
     # As complex numbers, points move by adding, and turn until the eyes are level by multiplying
     points = face[4:14:2] + 1j * face[5:14:2]
@@ -146,7 +147,8 @@ def score_verification(album: Album, pairs: Path) -> None:
     first = np.array([locate(line[0], line[1]) for line in lines])
     second = np.array([locate(line[-2] if len(line) == 4 else line[0], line[-1]) for line in lines])
 
-    distances = 1 - np.vecdot(album.vectors[first], album.vectors[second])
+    distances = np.empty(len(lines), dtype=np.float64)
+    nk.angular(album.vectors[first], album.vectors[second], out=distances)
     distances[~(album.has_face[first] & album.has_face[second])] = np.inf
     thresholds = 1 - np.arange(1000) / 1000
     told_apart = (distances[:, None] < thresholds) == same[:, None]

@@ -7,6 +7,7 @@ name = "face-biometrics"
 version = "3.0.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "numkong" },
     { name = "numpy" },
     { name = "opencv-python-headless" },
     { name = "usearch" },
@@ -14,10 +15,16 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "numkong", git = "https://github.com/ashvardanian/NumKong?rev=bf8e5a69e8fdb1ea20bea1ac924833be1bbe253e" },
     { name = "numpy", specifier = ">=2,<3" },
     { name = "opencv-python-headless", specifier = ">=5.1,<6" },
     { name = "usearch", git = "https://github.com/unum-cloud/USearch?rev=1f1b957281b13b7859bf2ea44f55a82ef25f9586" },
 ]
+
+[[package]]
+name = "numkong"
+version = "8.0.0rc1"
+source = { git = "https://github.com/ashvardanian/NumKong?rev=bf8e5a69e8fdb1ea20bea1ac924833be1bbe253e#bf8e5a69e8fdb1ea20bea1ac924833be1bbe253e" }
 
 [[package]]
 name = "numpy"

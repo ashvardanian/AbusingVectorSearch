@@ -26,10 +26,11 @@ What it adds is a way to say "nobody".
 - __USearch__ stores one embedding per enrolled photo in 16-bit `bf16` numbers, with the person as the key.
   It compares a new face to every enrolled one by default, as a wrong name may cost more than a slow answer.
   With `--traversal walk` it follows a graph of similar faces instead, and visits only a few of them.
+- __NumKong__ measures the angle between the two faces of every official test pair.
 - __NumPy__ picks the threshold and counts the mistakes.
 
 Embeddings are compared by the angle between them, as SFace was trained to spread people over a sphere.
-On vectors of unit length, the angle ranks neighbors exactly as Euclidean distance would.
+The angle ignores how long a vector is, so nothing has to be normalized first.
 
 The nearest neighbor always exists, even for a stranger, so the search alone would greet everyone as somebody.
 The demo therefore learns a threshold from strangers it is allowed to see, and tests it on others:
