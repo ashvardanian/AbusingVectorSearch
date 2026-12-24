@@ -4,12 +4,14 @@ Numbers, addresses and identifiers differ in every line, so any word with a digi
 Each line is then compared to all lines before it: a close one lends it a group, and a distant one means it's new.
 Only lines that differ from all earlier ones are remembered, so memory grows with the variety of a log.
 
-Pick how lines are compared:
+Pick what is compared, and how the closest line is found:
 
-- `--method bits-graph` hashes every word to one bit, and USearch walks a graph by the Jaccard distance.
-- `--method bits-scan` compares the same bits to all remembered lines with NumKong.
-- `--method minhash-scan` compares MinHashes of byte windows from StringZilla, also with NumKong.
-- `--method windows-graph` hands USearch the text itself, to find lines with most of the same byte windows.
+- `--features words` hashes every word to one bit, and compares them by the Jaccard distance.
+- `--features minhashes` compares MinHashes of byte windows from StringZilla, which are only scanned here.
+- `--features windows` hands USearch the text itself, to find lines with most of the same windows, only by a walk.
+- `--traversal walk` follows a USearch graph past most lines, and `scan` compares all of them with NumKong.
+
+Every new line must be remembered before the next one searches, so there is no batch to share between threads or GPUs.
 
 Pipe a log in, or score all methods against labels:
 
@@ -252,16 +254,19 @@ class GroupingMethod(NamedTuple):
     threshold: float
 
 
-GroupingMethodName = Literal["bits-graph", "bits-scan", "minhash-scan", "windows-graph"]
-"""Ways to compare a line to those before it."""
+LineFeatures = Literal["words", "minhashes", "windows"]
+"""What two lines may have in common."""
 
-GROUPING_METHODS: dict[GroupingMethodName, GroupingMethod] = {
-    "bits-graph": GroupingMethod(WordBitsGraphWalk, 0.21),
-    "bits-scan": GroupingMethod(WordBitsExactScan, 0.21),
-    "minhash-scan": GroupingMethod(MinhashExactScan, 0.01),
-    "windows-graph": GroupingMethod(ByteWindowsGraphWalk, 0.01),
+TraversalName = Literal["walk", "scan"]
+"""Ways to find the closest line: follow a graph, or compare all of them."""
+
+GROUPING_METHODS: dict[tuple[LineFeatures, TraversalName], GroupingMethod] = {
+    ("words", "walk"): GroupingMethod(WordBitsGraphWalk, 0.21),
+    ("words", "scan"): GroupingMethod(WordBitsExactScan, 0.21),
+    ("minhashes", "scan"): GroupingMethod(MinhashExactScan, 0.01),
+    ("windows", "walk"): GroupingMethod(ByteWindowsGraphWalk, 0.01),
 }
-"""Memory and threshold behind each method."""
+"""Memory and threshold behind each supported pair."""
 
 
 class LineGrouper:
@@ -455,7 +460,8 @@ def compare_methods_on_labeled_logs(directory: Path) -> None:
         "digits-masked": partial(group_equal_lines, LineMask({r"[0-9]+": "#"})),
         "words-masked": partial(group_equal_lines, WORDS_WITH_DIGITS_MASK),
     }
-    for name, method in GROUPING_METHODS.items():
+    for pair, method in GROUPING_METHODS.items():
+        name = "-".join(pair)
         threshold = pick_most_accurate_threshold(method.make_memory, tuning)
         placers[name] = partial(group_close_lines, method.make_memory, threshold)
         print(f"{name} groups best under the threshold {threshold:.2f}")
@@ -467,20 +473,30 @@ def compare_methods_on_labeled_logs(directory: Path) -> None:
         print_accuracy_by_system(title, systems, results)
 
 
-def main(method: GroupingMethodName, threshold: float | None, skip_fields: int, top: int, labels: Path | None) -> None:
+def main(
+    features: LineFeatures,
+    traversal: TraversalName,
+    threshold: float | None,
+    skip_fields: int,
+    top: int,
+    labels: Path | None,
+) -> None:
     """Score all methods if there are `labels`, or group the lines of the standard input."""
     if labels is not None:
         compare_methods_on_labeled_logs(labels)
         return
-    chosen = GROUPING_METHODS[method]
-    grouper = LineGrouper(chosen.make_memory(), chosen.threshold if threshold is None else threshold)
+    method = GROUPING_METHODS.get((features, traversal))
+    if method is None:
+        raise SystemExit(f"Can't {traversal} {features} here, so change --traversal")
+    grouper = LineGrouper(method.make_memory(), method.threshold if threshold is None else threshold)
     group_arriving_lines(grouper, skip_fields, top)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description="Find the odd log line", formatter_class=ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--features", choices=get_args(LineFeatures), default="words", help="what to compare")
     parser.add_argument(
-        "--method", choices=get_args(GroupingMethodName), default="bits-graph", help="how lines are compared"
+        "--traversal", choices=get_args(TraversalName), default="walk", help="how to find the closest line"
     )
     parser.add_argument("--threshold", type=float, help="largest distance within a group, instead of the method's own")
     parser.add_argument("--skip-fields", type=int, default=0, help="leading columns to ignore, like the date and host")

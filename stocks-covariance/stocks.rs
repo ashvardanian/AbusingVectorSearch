@@ -215,17 +215,16 @@ fn read_dates_and_closes(text: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-/// Parses the last closing prices of a company, and tells if its days match the calendar.
-fn fill_closes_on_calendar(text: &[u8], calendar: &[&[u8]], row: &mut [f32]) -> AnyResult<bool> {
-    let mut days = read_dates_and_closes(text);
-    for (price, date) in row.iter_mut().rev().zip(calendar) {
-        let Some((_, close)) = days.next().filter(|(day, _)| day == date) else { return Ok(false) };
+/// Parses closing prices from the last day back, leaving zeros once a day is not in the calendar.
+fn fill_closes_on_calendar(text: &[u8], calendar: &[&[u8]], row: &mut [f32]) -> AnyResult<()> {
+    let days = read_dates_and_closes(text).zip(calendar).take_while(|((day, _), date)| day == *date);
+    for (price, ((_, close), _)) in row.iter_mut().rev().zip(days) {
         *price = str::from_utf8(close)?.parse()?;
     }
-    Ok(true)
+    Ok(())
 }
 
-/// Tells if a price moved often enough, as a constant one has no correlation.
+/// Tells if a price has no zeros and moved often enough, as a constant one has no correlation.
 fn is_price_moving(row: &[f32]) -> bool {
     let changes = row.windows(2).filter(|pair| pair[0] != pair[1]).count();
     row.iter().all(|price| *price > 0.0) && changes > PRICES_PER_COMPANY / 2
@@ -242,10 +241,7 @@ fn load_price_history(
     let (rows, _) = prices.as_mut_slice().as_chunks_mut::<PRICES_PER_COMPANY>();
     rows.into_par_iter().with_schedule(pool, DynamicScheduler).for_each_fallible(|row, company, _| {
         let text = map_file(&stocks.join(&companies[company].ticker).with_added_extension("csv"))?;
-        if !fill_closes_on_calendar(&text, calendar, row)? {
-            row.fill(0.0);
-        }
-        AnyResult::Ok(())
+        fill_closes_on_calendar(&text, calendar, row)
     })??;
 
     let mut listed = Vec::with_capacity(companies.len());

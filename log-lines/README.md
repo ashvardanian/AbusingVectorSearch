@@ -57,11 +57,11 @@ Exact repeats take their group from a dictionary, so the index only sees the var
 
 Three more methods show what each choice is worth:
 
-- `bits-scan` compares the same bits to every stored line, so it never misses the closest one.
+- `--traversal scan` compares the same bits to every stored line, so it never misses the closest one.
   [NumKong](https://github.com/ashvardanian/NumKong) counts the shared bits.
-- `minhash-scan` takes all runs of 5 and 8 bytes instead of words.
+- `--features minhashes --traversal scan` takes all runs of 5 and 8 bytes instead of words.
   StringZilla shrinks them to 512 MinHashes, bytes that agree about as often as the two sets of runs overlap, and NumKong counts the ones that differ.
-- `windows-graph` gives USearch the text itself, and ranks earlier lines by the share of the new line's runs that they lack.
+- `--features windows` gives USearch the text itself, and ranks earlier lines by the share of the new line's runs that they lack.
 
 ## Results
 
@@ -76,10 +76,10 @@ I picked the words and the thresholds on half of the systems, and the table belo
 | :------------------------------ | -------: | -----------: | -----------: | ---------------: |
 | Equal with digits masked        |    53.1% |   298 of 298 |         86.8 |        6,314,022 |
 | Equal with words masked         |    66.0% |   297 of 298 |         38.6 |        7,706,044 |
-| Close by `bits-graph`           |    72.7% |   287 of 298 |      __3.5__ |          421,643 |
-| Close by `bits-scan`            |    72.7% |   287 of 298 |      __3.5__ |        2,491,954 |
-| Close by `minhash-scan`         |    66.0% |   297 of 298 |         38.5 |        2,125,457 |
-| Close by `windows-graph`        |    62.5% |   293 of 298 |         38.1 |          123,204 |
+| Close by words, on a walk       |    72.7% |   287 of 298 |      __3.5__ |          421,643 |
+| Close by words, in a scan       |    72.7% |   287 of 298 |      __3.5__ |        2,491,954 |
+| Close by MinHashes, in a scan   |    66.0% |   297 of 298 |         38.5 |        2,125,457 |
+| Close by byte runs, on a walk   |    62.5% |   293 of 298 |         38.1 |          123,204 |
 | Grouped by Drain in Loki ¹      |    59.1% |   222 of 298 |          5.3 |        2,087,853 |
 | Grouped by tuned Drain ²        |    84.0% |            … |            … |                … |
 
@@ -105,6 +105,7 @@ I picked the words and the thresholds on half of the systems, and the table belo
   The graph only pays off once a log has tens of thousands of distinct lines, and then it may miss the closest one.
 
 Only the search goes line by line, as each new line must be remembered before the next.
+That leaves no batch to share between threads or to send to a GPU, so there are no flags for them.
 
 ## Running It
 
@@ -131,7 +132,7 @@ uv run logs.py --labels ~/Data/loghub-2k
 ## In Go and Kubernetes
 
 The Go version groups lines like the Python one, and also runs as a `kubectl` plugin.
-It has two of the methods: `bits-graph` by default, and `bits-scan` with `--exact`.
+It only compares words, and takes the same `--traversal walk` or `scan`.
 It follows all pods that match a selector at once, with one goroutine reading each container and a single one owning the index:
 
 ```sh

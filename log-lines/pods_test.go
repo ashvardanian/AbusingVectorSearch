@@ -58,12 +58,21 @@ func groupPodLines(
 	ctx context.Context, t *testing.T, pods typed.PodInterface, options podLogOptions,
 ) (string, []lineGroup, error) {
 	t.Helper()
+	memory, err := openGraphWalk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := memory.close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	batches := make(chan lineBatch)
 	if err := sendPodLines(ctx, pods, options, batches); err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	found, err := groupArrivingLines(batches, &output, false, 0.21, 0)
+	found, err := groupArrivingLines(batches, &output, memory, 0.21, 0)
 	return output.String(), found, err
 }
 

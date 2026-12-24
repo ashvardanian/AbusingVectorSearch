@@ -3,11 +3,11 @@
 //
 // Any word with a digit counts as the same word, and every word sets one of 1024 bits. USearch
 // finds the closest earlier line by the Jaccard distance, or NumKong compares all of them with
-// --exact. A close line lends its group, and a distant one means that the new line is odd.
+// --traversal scan. A close line lends its group, and a distant one means that the new line is odd.
 // Repeated lines are looked up in a map, so memory grows with the variety of a log.
 //
 //	kubectl-oddlogs --skip-fields 3 < /var/log/auth.log
-//	kubectl-oddlogs --skip-fields 3 --exact /var/log/*.log
+//	kubectl-oddlogs --skip-fields 3 --traversal scan /var/log/*.log
 //	kubectl oddlogs --selector app=web --namespace shop
 //
 // File: log-lines/logs.go
@@ -57,6 +57,14 @@ type lineGroup struct {
 	text     string
 	distance float64
 	count    int
+}
+
+// lineMemory remembers the bits of lines with their groups, and finds the closest line.
+type lineMemory struct {
+	// closest returns the group of that line and the distance to it, which is one if there is none.
+	closest func(bits []byte) (group int, distance float64, err error)
+	insert  func(bits []byte, group int) error
+	close   func() error
 }
 
 // sendWholeLines passes on all whole lines of every read at once, until the source ends.
@@ -155,58 +163,69 @@ func bitsForUSearch(bits []byte) us.RowsView {
 	return us.RowsOf(row, bitsPerLine)
 }
 
-// findClosestByGraphWalk returns the group of the closest line and the distance to it, which is one
-// if there is none.
-func findClosestByGraphWalk(index *us.DenseIndex, arena *us.Arena, bits []byte) (int, float64, error) {
-	matches, err := index.Search(bitsForUSearch(bits), 1, arena, nil)
-	if err != nil {
-		return 0, 1, err
-	}
-	keys, distances, err := matches.Query(0)
-	if err != nil || len(keys) == 0 {
-		return 0, 1, err
-	}
-	number, isInteger := keys[0].Uint64()
-	if !isInteger {
-		return 0, 1, fmt.Errorf("the index returned the key %s, which is no group", keys[0])
-	}
-	return int(number), distances[0], nil
-}
-
-// findClosestByExactScan does the same with one call over the bits of all remembered lines.
-func findClosestByExactScan(rows []byte, owners []int, bits []byte) (int, float64) {
-	if len(owners) == 0 {
-		return 0, 1
-	}
-	distances := make([]float32, len(owners))
-	nk.JaccardsPackedU1(rows, nk.NewDotsPackedMatrixU1(bits, 1, bitsPerLine), distances, len(owners))
-	smallest := slices.Min(distances)
-	return owners[slices.Index(distances, smallest)], float64(smallest)
-}
-
-// groupArrivingLines prints every line that opens a group. A source that fails doesn't stop the
-// others, and its error is returned once they end.
-func groupArrivingLines(
-	batches <-chan lineBatch, output io.Writer, exact bool, threshold float64, fields uint,
-) (found []lineGroup, err error) {
+// openGraphWalk keeps the bits in a USearch graph, which many lines of one group enter under the
+// same key.
+func openGraphWalk() (lineMemory, error) {
 	index, err := us.DenseInitRam(us.DenseOptions{
 		Dimensions:   bitsPerLine,
 		Metric:       us.DenseMetricJaccard,
 		Quantization: us.ScalarU1x8,
 	}, nil)
 	if err != nil {
-		return nil, err
+		return lineMemory{}, err
 	}
-	defer func() { err = errors.Join(err, index.Close()) }()
 	arena, err := us.NewArena(nil)
 	if err != nil {
-		return nil, err
+		return lineMemory{}, errors.Join(err, index.Close())
 	}
-	defer func() { err = errors.Join(err, arena.Close()) }()
+	closest := func(bits []byte) (int, float64, error) {
+		matches, err := index.Search(bitsForUSearch(bits), 1, arena, nil)
+		if err != nil {
+			return 0, 1, err
+		}
+		keys, distances, err := matches.Query(0)
+		if err != nil || len(keys) == 0 {
+			return 0, 1, err
+		}
+		number, isInteger := keys[0].Uint64()
+		if !isInteger {
+			return 0, 1, fmt.Errorf("the index returned the key %s, which is no group", keys[0])
+		}
+		return int(number), distances[0], nil
+	}
+	insert := func(bits []byte, group int) error {
+		return index.Insert([]us.Key{us.KeyFromUint64(uint64(group))}, bitsForUSearch(bits), nil)
+	}
+	return lineMemory{closest, insert, func() error { return errors.Join(arena.Close(), index.Close()) }}, nil
+}
 
+// openExactScan keeps the bits in rows, which NumKong compares to a new line in one call.
+func openExactScan() lineMemory {
+	var rows []byte
+	var groups []int
+	closest := func(bits []byte) (int, float64, error) {
+		if len(groups) == 0 {
+			return 0, 1, nil
+		}
+		distances := make([]float32, len(groups))
+		nk.JaccardsPackedU1(rows, nk.NewDotsPackedMatrixU1(bits, 1, bitsPerLine), distances, len(groups))
+		smallest := slices.Min(distances)
+		return groups[slices.Index(distances, smallest)], float64(smallest), nil
+	}
+	insert := func(bits []byte, group int) error {
+		rows, groups = append(rows, bits...), append(groups, group)
+		return nil
+	}
+	return lineMemory{closest, insert, func() error { return nil }}
+}
+
+// groupArrivingLines prints every line that opens a group. A source that fails doesn't stop the
+// others, and its error is returned once they end.
+func groupArrivingLines(
+	batches <-chan lineBatch, output io.Writer, memory lineMemory, threshold float64, fields uint,
+) ([]lineGroup, error) {
+	var found []lineGroup
 	groups := map[string]int{} // By masked line
-	var rows []byte            // The bits of remembered lines, if the search is exact
-	var owners []int           // Their groups
 	var masked []byte
 	var failures error
 	for batch := range batches {
@@ -229,13 +248,7 @@ func groupArrivingLines(
 
 			unseen := string(masked)
 			bits := encodeWordsAsBits(unseen)
-			var owner int
-			var distance float64
-			if exact {
-				owner, distance = findClosestByExactScan(rows, owners, bits)
-			} else {
-				owner, distance, err = findClosestByGraphWalk(index, arena, bits)
-			}
+			owner, distance, err := memory.closest(bits)
 			if err != nil {
 				return found, err
 			}
@@ -250,15 +263,10 @@ func groupArrivingLines(
 			}
 			groups[unseen] = owner
 			found[owner].count++
-			switch {
-			case distance == 0:
-			case exact:
-				rows = append(rows, bits...)
-				owners = append(owners, owner)
-			default:
-				err = index.Insert([]us.Key{us.KeyFromUint64(uint64(owner))}, bitsForUSearch(bits), nil)
+			if distance == 0 {
+				continue
 			}
-			if err != nil {
+			if err := memory.insert(bits, owner); err != nil {
 				return found, err
 			}
 		}
@@ -287,8 +295,8 @@ func printGroupSummary(output io.Writer, found []lineGroup, top uint) error {
 	return err
 }
 
-func groupLogsFromFlags() error {
-	exact := flag.Bool("exact", false, "compare to all remembered lines with NumKong, not through the USearch graph")
+func groupLogsFromFlags() (err error) {
+	traversal := flag.String("traversal", "walk", "how to find the closest line: walk a graph, or scan all lines")
 	threshold := flag.Float64("threshold", 0.21, "largest distance within a group")
 	fields := flag.Uint("skip-fields", 0, "leading columns to ignore, like the date and host")
 	top := flag.Uint("top", 10, "groups and lines to list at the end")
@@ -306,6 +314,20 @@ func groupLogsFromFlags() error {
 		return errors.New("pick either a selector of pods or files")
 	}
 
+	var memory lineMemory
+	switch *traversal {
+	case "walk":
+		memory, err = openGraphWalk()
+	case "scan":
+		memory = openExactScan()
+	default:
+		err = fmt.Errorf("--traversal can walk or scan, but not %s", *traversal)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, memory.close()) }()
+
 	batches := make(chan lineBatch)
 	if options.selector == "" {
 		go sendFileLines(flag.Args(), batches)
@@ -321,7 +343,7 @@ func groupLogsFromFlags() error {
 			return err
 		}
 	}
-	found, err := groupArrivingLines(batches, os.Stdout, *exact, *threshold, *fields)
+	found, err := groupArrivingLines(batches, os.Stdout, memory, *threshold, *fields)
 	return errors.Join(err, printGroupSummary(os.Stdout, found, *top))
 }
 
