@@ -89,7 +89,7 @@
 #include <stdexcept>   // `std::invalid_argument`, `std::runtime_error`
 #include <string>      // `std::string`
 #include <string_view> // `std::string_view`
-#include <utility>     // `std::move`, `std::to_underlying`
+#include <utility>     // `std::move`, `std::to_underlying`, `std::unreachable`
 
 #include <cxxopts.hpp> // `cxxopts::Options`, `cxxopts::value`
 
@@ -642,6 +642,24 @@ ranking_t rank_by(std::string_view name, dataset_t const& dataset, fu::pool_t& p
     return walked;
 }
 
+/** What makes two boards alike. */
+enum class metric_t { piece_overlap_k, capture_threats_k };
+
+metric_t parse_metric(sz::string_view_t name) noexcept(false) {
+    if (name == "piece-overlap") return metric_t::piece_overlap_k;
+    if (name == "capture-threats") return metric_t::capture_threats_k;
+    throw std::invalid_argument("Expected piece-overlap or capture-threats as the metrics");
+}
+
+/** Chooses between graphs compiled for each metric, so that comparing boards never branches. */
+ranking_t rank_by(metric_t metric, dataset_t const& dataset, fu::pool_t& pool) noexcept(false) {
+    switch (metric) {
+    case metric_t::piece_overlap_k: return rank_by<piece_overlap_k>("piece overlap", dataset, pool);
+    case metric_t::capture_threats_k: return rank_by<capture_threats_k>("capture threats", dataset, pool);
+    }
+    std::unreachable();
+}
+
 /** Draws puzzles from other games for every query. */
 ranking_t rank_randomly(dataset_t const& dataset) noexcept(false) {
     ranking_t random {"random pairs", neighbor_rows<nk::u32_t>(dataset.queries.size())};
@@ -740,11 +758,12 @@ cxxopts::Options describe_options() noexcept(false) {
     auto const number = [](char const* fallback) noexcept(false) {
         return cxxopts::value<std::size_t>()->default_value(fallback);
     };
-    options.add_options()                                                                         //
-        ("puzzles", "CSV file with Lichess puzzles", text("lichess_db_puzzle.csv"))               //
-        ("count", "Puzzles to index", number("1000000"))                                          //
-        ("queries", "Held-out puzzles to search for, following the indexed ones", number("2000")) //
-        ("threads", "CPU threads, or 0 for all cores", number("0"))                               //
+    options.add_options()                                                                                     //
+        ("puzzles", "CSV file with Lichess puzzles", text("lichess_db_puzzle.csv"))                           //
+        ("count", "Puzzles to index", number("1000000"))                                                      //
+        ("queries", "Held-out puzzles to search for, following the indexed ones", number("2000"))             //
+        ("metric", "Metrics to compare, the first being the baseline", text("piece-overlap,capture-threats")) //
+        ("threads", "CPU threads, or 0 for all cores", number("0"))                                           //
         ("help", "Print this help");
     return options;
 }
@@ -759,6 +778,11 @@ int main(int argc, char** argv) try {
     std::size_t const count = arguments["count"].as<std::size_t>(), queries = arguments["queries"].as<std::size_t>();
     if (count < candidates_k || !queries)
         throw std::invalid_argument(std::format("Expected at least {} puzzles and one query", candidates_k));
+    st::vector<metric_t> metrics;
+    sz::string_view_t const names = arguments["metric"].as<std::string>();
+    for (sz::string_view_t const name : sz::split(names, ","))
+        require(metrics.push_back(parse_metric(name)), "keep a metric");
+
     fs::path const path = arguments["puzzles"].as<std::string>();
     auto const [file, status] = us::util::mapped_file_t::read(path.string());
     if (failed(status)) throw std::invalid_argument(std::format("Can't open {}", path.string()));
@@ -773,10 +797,11 @@ int main(int argc, char** argv) try {
     dataset_t const dataset {std::span {puzzles}.first(count), std::span {puzzles}.last(queries)};
     std::println("Searching {} puzzles for {} held-out ones", dataset.puzzles.size(), dataset.queries.size());
 
-    std::array<ranking_t, 2> const rankings = {rank_by<piece_overlap_k>("piece overlap", dataset, pool),
-                                               rank_by<capture_threats_k>("capture threats", dataset, pool)};
+    st::vector<ranking_t> rankings;
+    for (metric_t const metric : metrics)
+        require(rankings.push_back(rank_by(metric, dataset, pool)), "keep the ranking");
     print_scores(dataset, rankings);
-    print_example(dataset, rankings.back());
+    print_example(dataset, rankings[rankings.size() - 1]);
     return EXIT_SUCCESS;
 }
 catch (std::exception const& error) {

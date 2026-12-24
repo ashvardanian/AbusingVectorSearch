@@ -204,6 +204,7 @@ Built-in metrics remain the faster choice for plain bits, as USearch compares ma
 ```sh
 cmake -B build && cmake --build build --target chess
 build/chess --count 200000
+build/chess --count 200000 --metric capture-threats
 ```
 
 Read [the article](https://ashvardanian.com/posts/abusing-vector-search/) for the idea behind these demos, and see [USearch](https://www.unum.cloud/engines/usearch) for the engine.
