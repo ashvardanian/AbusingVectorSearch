@@ -253,24 +253,37 @@ enum class state_t : std::uint8_t { alone_k, defended_k, attacked_k, hanging_k }
 /** Which side can move a piece to an empty square, ours being the one to move. */
 enum class reach_t : std::uint8_t { nobody_k, ours_k, theirs_k, both_k };
 
-/**
- *  @brief A square from A1 to H8, with the piece in the lower half, and its state in the upper one.
- *
- *  - Bits 0-2 hold the kind of the piece, from 1 in the order of @c pieces_k, or 0 if empty.
- *  - Bits 4-5 hold the @c state_t of the piece, or the @c reach_t of an empty square.
- *  - Bits 3 and 7 are set for pieces of the opponent, and bit 6 for any piece, so either half only
- *    matches a square with a piece of the same side.
- */
-using square_t = std::uint8_t;
-
-/** What USearch stores: a position, and all points it can score, which every distance needs. */
+/** What USearch stores: a position, with one bitboard per yes-or-no question about a square. */
 struct board_t {
-    std::array<square_t, 64> squares {};
 
-    /** The lowest bit is set within two squares of our king, and the next one, of theirs. */
-    std::array<std::uint8_t, 64> near_kings {};
+    /** Three bits of the kind of the piece, from 1 in the order of @c pieces_k, or 0 if empty. */
+    std::array<u64_t, 3> kind {};
+
+    /** Two bits of the @c state_t of the piece, or of the @c reach_t of an empty square. */
+    std::array<u64_t, 2> state {};
+
+    /** Pieces of the opponent, and the squares within two steps of either king. */
+    u64_t theirs = 0, near_ours = 0, near_theirs = 0;
+
+    /** All points it can score, which every distance needs. */
     std::uint16_t total = 0;
+
+    u64_t occupied() const noexcept { return kind[0] | kind[1] | kind[2]; }
+
+    /** The kind of the piece on a square from A1 to H8, plus 8 if it's the opponent's. */
+    std::size_t piece_at(std::size_t square) const noexcept {
+        return (kind[0] >> square & 1) | (kind[1] >> square & 1) << 1 | (kind[2] >> square & 1) << 2 |
+               (theirs >> square & 1) << 3;
+    }
 };
+
+/** The squares where a number, stored as one bitboard per bit, equals the @p value. */
+template <std::size_t bits_>
+u64_t squares_with(std::array<u64_t, bits_> const& number, std::size_t value) noexcept {
+    u64_t squares = ~u64_t {0};
+    for (auto const [bit, ones] : nk::enumerate(number)) squares &= value >> bit & 1 ? ones : ~ones;
+    return squares;
+}
 
 /** How many pieces of every kind attack one square. */
 using attackers_t = std::array<std::uint8_t, 6>;
@@ -294,21 +307,21 @@ board_t judge(bitboards_t const& pieces) noexcept {
     board_t board;
     std::array<std::array<attackers_t, 2>, 64> attackers {};
     for (auto const [column, squares] : nk::enumerate(pieces)) {
+        for (auto [bit, ones] : nk::enumerate(board.kind)) ones |= (column % 6 + 1) >> bit & 1 ? squares : 0;
+        board.theirs |= column < 6 ? 0 : squares;
         for (u64_t left = squares; left; left &= left - 1) {
-            board.squares[static_cast<std::size_t>(std::countr_zero(left))] = static_cast<square_t>(
-                (column % 6 + 1) | column / 6 << 3 | 1 << 6 | column / 6 << 7);
             for (u64_t reached = attack(column, left & -left, free); reached; reached &= reached - 1)
                 ++attackers[static_cast<std::size_t>(std::countr_zero(reached))][column / 6][column % 6];
         }
     }
 
     // Two steps of a king
-    u64_t near_ours = pieces[5], near_theirs = pieces[11];
-    for (u64_t* const zone : {&near_ours, &near_ours, &near_theirs, &near_theirs}) *zone |= attack(5, *zone, free);
+    board.near_ours = pieces[5], board.near_theirs = pieces[11];
+    for (u64_t* const zone : {&board.near_ours, &board.near_ours, &board.near_theirs, &board.near_theirs})
+        *zone |= attack(5, *zone, free);
 
     for (auto const [index, sides] : nk::enumerate(attackers)) {
-        square_t& square = board.squares[index];
-        std::size_t const kind = square & 7, owner = square >> 7;
+        std::size_t const kind = board.piece_at(index) & 7, owner = board.piece_at(index) >> 3;
         bool const guarded = sides[owner] != attackers_t {}, attacked = sides[1 - owner] != attackers_t {};
         reach_t const reach = guarded && attacked ? reach_t::both_k
                               : attacked          ? reach_t::theirs_k
@@ -317,8 +330,8 @@ board_t judge(bitboards_t const& pieces) noexcept {
         state_t state = guarded ? state_t::defended_k : state_t::alone_k;
         if (kind && attacked)
             state = capture_gain(kind - 1, sides[1 - owner], sides[owner]) ? state_t::hanging_k : state_t::attacked_k;
-        square = static_cast<square_t>(square | (kind ? std::to_underlying(state) : std::to_underlying(reach)) << 4);
-        board.near_kings[index] = static_cast<std::uint8_t>((near_ours >> index & 1) | (near_theirs >> index & 1) << 1);
+        u64_t const code = kind ? std::to_underlying(state) : std::to_underlying(reach);
+        board.state[0] |= (code & 1) << index, board.state[1] |= (code >> 1) << index;
     }
     return board;
 }
@@ -446,11 +459,6 @@ constexpr points_t capture_threats_k = {
     .near_king = 2,
 };
 
-/** What one square scores, depending on what the other board has there. */
-struct score_t {
-    std::uint8_t same, same_piece, same_state;
-};
-
 /**
  *  @brief One minus the points that two boards share, out of the points on either of them.
  *
@@ -461,32 +469,37 @@ struct score_t {
 template <points_t const& points_>
 struct board_metric {
     board_t query {};
-    std::array<std::uint8_t, 64> same {}, same_piece {}, same_state {};
+
+    /** The points of all squares, with one bitboard per bit: if the other board has the same piece
+     *  in the same state, only the same piece, or only the same state. */
+    std::array<u64_t, 8> same {}, same_piece {}, same_state {};
     std::array<board_t const*, 64> staged {};
     std::size_t staged_count = 0;
 
-    static score_t score_of(square_t square) noexcept {
-        std::size_t const kind = square & 7, state = square >> 4 & 3;
-        return {points_.same_piece[kind][state + 1], points_.same_piece[kind][0],
-                kind ? points_.other_piece[state + 1] : std::uint8_t {0}};
+    /** Adds the @p points of some @p squares to numbers stored as one bitboard per bit. */
+    static void assign(std::array<u64_t, 8>& numbers, u64_t squares, std::uint8_t points) noexcept {
+        for (auto [bit, ones] : nk::enumerate(numbers)) ones |= squares & (0 - u64_t {points >> bit & 1u});
     }
 
     /** Completes a board before it's stored or searched for. */
     static board_t weigh(board_t board) noexcept {
-        board.total = 0;
-        for (auto const [square, near_king] : std::views::zip(board.squares, board.near_kings))
-            board.total = static_cast<std::uint16_t>(board.total +
-                                                     score_of(square).same * (near_king ? points_.near_king : 1));
+        board_metric itself;
+        itself.reset(board);
+        board.total = itself.shared_with(board);
         return board;
     }
 
     /** Looks the points up once per query, not once per candidate. */
     void reset(board_t const& board) noexcept {
-        query = board, staged_count = 0;
-        for (auto [square, both, piece, state] : std::views::zip(query.squares, same, same_piece, same_state)) {
-            score_t const score = score_of(square);
-            both = score.same, piece = score.same_piece, state = score.same_state;
+        query = board, staged_count = 0, same = {}, same_piece = {}, same_state = {};
+        for (auto const& [kind, points] : nk::enumerate(points_.same_piece)) {
+            u64_t const squares = squares_with(board.kind, kind);
+            assign(same_piece, squares, points[0]);
+            for (std::size_t const state : std::views::iota(0uz, 4uz))
+                assign(same, squares & squares_with(board.state, state), points[state + 1]);
         }
+        for (std::size_t const state : std::views::iota(0uz, 4uz))
+            assign(same_state, board.occupied() & squares_with(board.state, state), points_.other_piece[state + 1]);
     }
 
     us::basic::metric_staging_t push(board_t const& board) noexcept {
@@ -503,16 +516,21 @@ struct board_metric {
         staged_count = 0;
     }
 
-    /** Loads every byte before any choice, or compilers would go square by square, far slower. */
+    /** Compares all squares at once, counting those that score 1, 2, 4 and so on, up to 128. */
     std::uint16_t shared_with(board_t const& board) const noexcept {
-        std::uint16_t shared = 0;
-        for (auto const [ours, theirs, both, piece, state, near_ours, near_theirs] : std::views::zip(
-                 query.squares, board.squares, same, same_piece, same_state, query.near_kings, board.near_kings)) {
-            int const differ = ours ^ theirs;
-            int const points = std::max({differ ? 0 : both, differ & 15 ? 0 : piece, differ >> 4 ? 0 : state});
-            shared = static_cast<std::uint16_t>(shared + points * (near_ours & near_theirs ? points_.near_king : 1));
+        u64_t const other_side = query.theirs ^ board.theirs;
+        u64_t const piece = ~((query.kind[0] ^ board.kind[0]) | (query.kind[1] ^ board.kind[1]) |
+                              (query.kind[2] ^ board.kind[2]) | other_side);
+        u64_t const state = ~((query.state[0] ^ board.state[0]) | (query.state[1] ^ board.state[1]) |
+                              (query.occupied() ^ board.occupied()) | other_side);
+        u64_t const near_king = (query.near_ours & board.near_ours) | (query.near_theirs & board.near_theirs);
+        int shared = 0;
+        for (std::size_t const bit : std::views::iota(0uz, 8uz)) {
+            u64_t const scored = (same[bit] & piece & state) | (same_piece[bit] & piece & ~state) |
+                                 (same_state[bit] & state & ~piece);
+            shared += (std::popcount(scored) + std::popcount(scored & near_king) * (points_.near_king - 1)) << bit;
         }
-        return shared;
+        return static_cast<std::uint16_t>(shared);
     }
 };
 
@@ -732,8 +750,8 @@ void print_example(dataset_t const& dataset, ranking_t const& last) noexcept(fal
     for (std::size_t const rank : std::views::iota(0uz, 8uz) | std::views::reverse) {
         for (board_t const& board : boards) {
             std::print("  {}", rank + 1);
-            for (square_t const square : std::span {board.squares}.subspan(rank * 8, 8))
-                std::print(" {}", symbols_k[square & 15]);
+            for (std::size_t const file : std::views::iota(0uz, 8uz))
+                std::print(" {}", symbols_k[board.piece_at(rank * 8 + file)]);
             std::print("   ");
         }
         std::println();
@@ -743,9 +761,10 @@ void print_example(dataset_t const& dataset, ranking_t const& last) noexcept(fal
         columns_t const columns = columns_of(puzzle.line);
         std::print("  https://lichess.org/training/{}: {}\n  Hanging:", std::string_view {columns.id},
                    std::string_view {columns.themes});
-        for (auto const [index, square] : nk::enumerate(board.squares))
-            if (square & 7 && static_cast<state_t>(square >> 4 & 3) == state_t::hanging_k)
-                std::print(" {}{}{}", symbols_k[square & 15], "abcdefgh"[index % 8], index / 8 + 1);
+        for (u64_t hanging = board.occupied() & board.state[0] & board.state[1]; hanging; hanging &= hanging - 1) {
+            std::size_t const index = static_cast<std::size_t>(std::countr_zero(hanging));
+            std::print(" {}{}{}", symbols_k[board.piece_at(index)], "abcdefgh"[index % 8], index / 8 + 1);
+        }
         std::println();
     }
 }

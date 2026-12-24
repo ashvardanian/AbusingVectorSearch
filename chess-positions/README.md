@@ -147,11 +147,16 @@ An empty square scores 12 if both sides reach it on both boards, and 6 if only t
 Squares within two steps of the same king on both boards count twice.
 We call this metric __capture threats__.
 
-With the piece in one half of a byte and its state in the other, one XOR tells which column applies, and the highest score wins:
+A board is stored as bitboards, with one bit per square, so one XOR compares all 64 squares.
+One mask then tells where both boards have the same piece, another where the states match, and a third what is near the same king.
+The points of the query are split too, with one bitboard per binary digit, so adding them up only takes counting bits:
 
 ```cpp
-int const differ = ours ^ theirs;
-int const points = std::max({differ ? 0 : both, differ & 15 ? 0 : piece, differ >> 4 ? 0 : state});
+for (std::size_t const bit : std::views::iota(0uz, 8uz)) {
+    u64_t const scored = (same[bit] & piece & state) | (same_piece[bit] & piece & ~state) |
+                         (same_state[bit] & state & ~piece);
+    shared += (std::popcount(scored) + std::popcount(scored & near_king) * (points_.near_king - 1)) << bit;
+}
 ```
 
 With another table, the same code gives 1 point for the same piece on the same square.
@@ -188,13 +193,13 @@ If you write a metric of your own, watch for these:
 
 - __Keep it smooth__, as above, symmetric, and zero only for equal values.
   The triangle inequality is proven for ours without the doubling near kings, and with it, none of 3 million triples of puzzles broke it.
-- __Prepare the query once.__
+- __Prepare the query once, and quickly.__
   USearch calls `reset` with a query, `push` with up to 64 candidates, and `drain` for all their distances, so look the points up in `reset`.
+  Linking the graph also calls it for every neighbor it considers, so ours goes through pieces and states, not through squares.
 - __Point, don't copy.__
   Candidates stay in place until `drain` returns.
-- __Load first, choose later.__
-  Compilers compare 16 squares at once if every byte is read before the first `?:`.
-  Reading `pieces[square]` inside of it, or chaining several `?:`, made our loop over 20 times slower.
+- __Compare many squares at once.__
+  Bitboards need no loop over squares and no branches, and fit a board into 72 bytes, where a byte per square and its king zone took 130.
 - __Give every thread its own__, as a metric remembers its query and candidates.
 - __Measure recall__ against a scan by the same metric.
   A graph that suits one metric may lose neighbors by another, and a wider walk brings them back.
