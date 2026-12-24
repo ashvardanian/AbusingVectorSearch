@@ -5,7 +5,8 @@ A map lists the sights around you, but not which ones hide behind the next stree
 - Rasterio turns two laser scans of Edinburgh, with and without buildings and trees, into grids of heights.
 - USearch reads such a grid in place, lists attractions around you with `NEAR`, and checks sight lines with `VISIBLE`.
   Given a compass heading, `SEEN` also drops what a camera pointed there would leave out of its frame.
-- NumKong ranks attractions by Haversine distance alone, to show how many of the closest ones are out of sight.
+- NumKong ranks attractions by Vincenty distance alone, to show how many of the closest ones are out of sight.
+  It is an alternative to PyProj for distances on the ellipsoid, 5-7x faster on common hardware.
 - PyProj and NumPy check the answers without the index, following every sight line in short steps.
 
 An attraction counts as visible if its highest point is, so you may miss the top while standing at the door.
@@ -191,9 +192,12 @@ def find(
 
 
 def find_nearest(eyes: Doubles, targets: Doubles) -> NDArray[np.bool_]:
-    """Mark the targets closest to every eye along a sphere, whether or not anything blocks the view."""
-    packed_eyes, packed_targets = (nk.haversines_pack(*np.radians(places[:, :2].T)) for places in (eyes, targets))
-    metres = np.asarray(nk.haversines_packed(packed_eyes, packed_targets))
+    """Mark the targets closest to every eye, whether or not anything blocks the view.
+
+    NumKong measures along the ellipsoid, as an alternative to PyProj that is 5-7x faster on common hardware.
+    """
+    packed_eyes, packed_targets = (nk.vincentys_pack(*np.radians(places[:, :2].T)) for places in (eyes, targets))
+    metres = np.asarray(nk.vincentys_packed(packed_eyes, packed_targets))
     found = np.zeros(metres.shape, dtype=np.bool_)
     np.put_along_axis(found, np.argpartition(metres, NEAREST, axis=1)[:, :NEAREST], True, axis=1)
     return found
@@ -258,7 +262,7 @@ def main(latitude: float, longitude: float, heading: float, field_of_view: float
     executor = Executor.for_ram()
     eyes = sample_open_places(surface, ground)
     answers = {
-        f"{NEAREST} nearest by Haversine": find_nearest(eyes, targets),
+        f"{NEAREST} nearest by Vincenty": find_nearest(eyes, targets),
         "All attractions nearby": find(index, executor, eyes, GeospatialRelation.NEAR, metres),
         "Not hidden by hills": find(hills_index, executor, eyes, GeospatialRelation.VISIBLE, metres),
         "Not hidden by anything": find(index, executor, eyes, GeospatialRelation.VISIBLE, metres),

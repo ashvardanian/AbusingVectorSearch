@@ -24,7 +24,8 @@ The distance between two of them is a straight line in meters, and a match also 
 - __Rasterio__ turns two laser scans of the city into height grids with 1-meter cells: one of the bare ground, and one that includes buildings and trees.
 - __USearch__ links attractions to their neighbors in a graph, so a search walks towards you instead of measuring every distance.
   It then follows each sight line across the grid, bending it for the Earth's curve and the air's refraction, and drops the attractions that something blocks.
-- __NumKong__ ranks attractions by distance along the globe alone, as a plain nearest-neighbor search would.
+- __NumKong__ ranks attractions by distance alone, as a plain nearest-neighbor search would.
+  It follows Vincenty's formula for a slightly flattened Earth, where a perfect sphere would be meters off within a city.
 - __PyProj and NumPy__ repeat the job without the index, checking every sight line twice per meter, to score the answers.
 
 The grid is handed to the index once, and the question stays short:
@@ -45,7 +46,7 @@ A pair is one place and one attraction near it:
 
 | Answer                        |  Pairs | Precision | Recall |
 | :---------------------------- | -----: | --------: | -----: |
-| 10 nearest by Haversine       |  4,000 |      3.2% |  22.8% |
+| 10 nearest by Vincenty        |  4,000 |      3.2% |  22.8% |
 | All attractions nearby        | 27,148 |      2.1% | 100.0% |
 | Not hidden by hills           |  8,679 |      6.6% | 100.0% |
 | Not hidden by hills or houses |    563 |     99.8% |  98.8% |
