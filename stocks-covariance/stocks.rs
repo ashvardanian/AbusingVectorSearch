@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use forkunion as fu;
 use fu::prelude::*;
 use memmap2::Mmap;
@@ -31,6 +31,9 @@ use stringzilla as sz;
 use sz::StringZillableBinary;
 use us::DenseVerbs;
 use usearch as us;
+
+const GPU_VENDORS_BY_PREFIX: [(&str, us::GPUVendor); 3] =
+    [("cuda", us::GPUVendor::Nvidia), ("rocm", us::GPUVendor::Amd), ("metal", us::GPUVendor::Apple)];
 
 /// About a year of trading.
 const WINDOW_DAYS: usize = 256;
@@ -71,6 +74,14 @@ const NOT_CONTIGUOUS: &str = "Rows have gaps between their numbers";
 
 type AnyResult<Value> = Result<Value, Box<dyn Error + Send + Sync>>;
 
+#[derive(Clone, Copy, ValueEnum)]
+enum TraversalName {
+    /// Follow the links of a graph past most rows
+    Walk,
+    /// Compare a query to all rows
+    Scan,
+}
+
 /// Expose twin holdings.
 #[derive(Parser)]
 struct Arguments {
@@ -80,6 +91,15 @@ struct Arguments {
     /// Table with industries of tickers
     #[arg(long, default_value = "equities.csv")]
     equities: PathBuf,
+    /// Where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1
+    #[arg(long, default_value = "cpu")]
+    devices: String,
+    /// How USearch finds neighbors
+    #[arg(long, default_value = "walk")]
+    traversal: TraversalName,
+    /// CPU threads, or 0 for all cores
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
 }
 
 /// A ticker with the hash of its industry.
@@ -140,11 +160,11 @@ impl TextColumn {
     /// Counts the matches of a pattern in every text.
     fn count_pattern_matches(&self, pattern: &str) -> AnyResult<Vec<usize>> {
         let stream = sz::Stream::default(sz::Capabilities::enabled_cpu());
-        let mut engine = sz::RegexEngine::new(&[pattern], sz::CaseSensitivity::Cased, &stream)?;
+        let mut setup = sz::RegexEngine::new(&[pattern], sz::CaseSensitivity::Cased, &stream)?;
         let texts = sz::StringsView::from_u64_tape(&self.bytes, &self.offsets)?;
         let mut counts = vec![0; texts.len()];
         let mut span = sz::VectorSpan::from_slice(&mut counts)?;
-        stream.scope(|scope| engine.counts(scope, texts, &mut span))?;
+        stream.scope(|scope| setup.counts(scope, texts, &mut span))?;
         Ok(counts)
     }
 }
@@ -313,16 +333,49 @@ fn rank_window_without_market(
     fill_rows(returns.view(), ranks.span(), rank_days_by_return)
 }
 
-/// Creates an empty index of inner products.
-fn create_stock_index(scalar: us::Scalar) -> us::Result<us::DenseIndex> {
-    let options = us::DenseOptions {
-        dimensions: WINDOW_DAYS,
-        metric: us::DenseMetric::Inner,
-        quantization: scalar,
-        connectivity: GRAPH_CONNECTIVITY,
-        ..us::DenseOptions::default()
+/// What runs the searches, how to make an index they can use, and how a query visits its rows.
+struct DeviceSetup {
+    executor: us::Executor,
+    init_index: fn(&us::DenseOptions, &[i32]) -> us::Result<us::DenseIndex>,
+    ordinals: Vec<i32>,
+    connectivity: usize,
+    traversal: us::Traversal,
+}
+
+/// Splits names like `cuda:0,cuda:1` into the vendor they share and the numbers of its GPUs.
+fn parse_gpus(devices: &str) -> Option<(us::GPUVendor, Vec<i32>)> {
+    let names = devices.split(',').map(|name| name.split_once(':').unwrap_or((name, "0")));
+    let (prefixes, numbers): (Vec<&str>, Vec<&str>) = names.unzip();
+    let (_, vendor) = GPU_VENDORS_BY_PREFIX.into_iter().find(|(prefix, _)| *prefix == prefixes[0])?;
+    let ordinals = numbers.iter().map(|number| number.parse().ok()).collect::<Option<Vec<i32>>>()?;
+    prefixes.iter().all(|prefix| *prefix == prefixes[0]).then_some((vendor, ordinals))
+}
+
+/// Starts CPU threads, or opens GPUs of one vendor by names like `cuda:0,cuda:1`.
+fn open_devices(devices: &str, traversal: TraversalName, threads: usize) -> AnyResult<DeviceSetup> {
+    let (traversal, connectivity) = match traversal {
+        TraversalName::Walk => (us::Traversal::Walk, GRAPH_CONNECTIVITY),
+        // A scan follows no links, so its index gets as few as possible
+        TraversalName::Scan => (us::Traversal::Scan, 2),
     };
-    us::DenseIndex::init_ram(&options, &[])
+    if devices == "cpu" {
+        let executor = us::Executor::for_ram(&[], None, threads, 0)?;
+        // Idle threads would otherwise spin while the files load
+        executor.drain(us::Mood::Parked)?;
+        let init_index = us::DenseIndex::init_ram;
+        return Ok(DeviceSetup { executor, init_index, ordinals: Vec::new(), connectivity, traversal });
+    }
+    let (vendor, ordinals) =
+        parse_gpus(devices).ok_or("--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1")?;
+    if vendor != us::GPUVendor::Nvidia && traversal == us::Traversal::Scan {
+        return Err(format!("USearch can't scan on {devices} yet, so add --traversal walk").into());
+    }
+    let executor =
+        us::Executor::for_vram(&ordinals, None, 0).map_err(|error| format!("USearch can't open {devices}: {error}"))?;
+    if us::Arena::new_in(&executor)?.describe()?.vendor != vendor {
+        return Err(format!("USearch wasn't built for {devices}").into());
+    }
+    Ok(DeviceSetup { executor, init_index: us::DenseIndex::init_vram, ordinals, connectivity, traversal })
 }
 
 /// Numbers all rows, to serve as their keys.
@@ -331,9 +384,16 @@ fn make_row_keys(count: usize) -> Vec<us::Key> {
 }
 
 /// Indexes rows under their row numbers.
-fn index_stocks<Value: us::Element>(rows: &nk::Matrix<Value>, executor: &us::Executor) -> us::Result<us::DenseIndex> {
-    let index = create_stock_index(Value::SCALAR)?;
-    index.on(executor).insert(&make_row_keys(rows.shape()[0]), rows)?;
+fn index_stocks<Value: us::Element>(rows: &nk::Matrix<Value>, setup: &DeviceSetup) -> us::Result<us::DenseIndex> {
+    let options = us::DenseOptions {
+        dimensions: WINDOW_DAYS,
+        metric: us::DenseMetric::Inner,
+        quantization: Value::SCALAR,
+        connectivity: setup.connectivity,
+        ..us::DenseOptions::default()
+    };
+    let index = (setup.init_index)(&options, &setup.ordinals)?;
+    index.on(&setup.executor).insert(&make_row_keys(rows.shape()[0]), rows)?;
     Ok(index)
 }
 
@@ -341,12 +401,14 @@ fn index_stocks<Value: us::Element>(rows: &nk::Matrix<Value>, executor: &us::Exe
 fn find_neighbors_with_usearch<Value: us::Element>(
     index: &us::DenseIndex,
     queries: &nk::Matrix<Value>,
-    executor: &us::Executor,
+    setup: &DeviceSetup,
     arena: &mut us::Arena,
     neighbors: &mut [[usize; NEIGHBORS_PER_QUERY]],
 ) -> AnyResult<()> {
-    let config = us::DenseSearchConfig { expansion_factor: GRAPH_EXPANSION, ..(NEIGHBORS_PER_QUERY + 1).into() };
-    let matches = index.on(executor).search(queries, config, arena)?;
+    let traversal = setup.traversal;
+    let config =
+        us::DenseSearchConfig { expansion_factor: GRAPH_EXPANSION, traversal, ..(NEIGHBORS_PER_QUERY + 1).into() };
+    let matches = index.on(&setup.executor).search(queries, config, arena)?;
     for (query, (closest, found)) in neighbors.iter_mut().zip(matches.iter()?).enumerate() {
         let mut others = found.keys.iter().filter(|key| **key != us::Key::from(query as u64));
         for neighbor in closest {
@@ -453,17 +515,17 @@ fn measure_rank_correlation(left: &[i8; WINDOW_DAYS], right: &[i8; WINDOW_DAYS])
 /// Threads and memory to score one view after another.
 struct ViewScorer<'a> {
     companies: &'a [Company],
-    executor: &'a us::Executor,
+    setup: &'a DeviceSetup,
     arena: us::Arena<'a>,
     exact: Vec<[usize; NEIGHBORS_PER_QUERY]>,
     approximate: Vec<[usize; NEIGHBORS_PER_QUERY]>,
 }
 
 impl<'a> ViewScorer<'a> {
-    fn new(companies: &'a [Company], executor: &'a us::Executor) -> AnyResult<Self> {
+    fn new(companies: &'a [Company], setup: &'a DeviceSetup) -> AnyResult<Self> {
         let [exact, approximate] =
             [vec![[0; NEIGHBORS_PER_QUERY]; companies.len()], vec![[0; NEIGHBORS_PER_QUERY]; companies.len()]];
-        Ok(ViewScorer { companies, executor, arena: us::Arena::new_in(executor)?, exact, approximate })
+        Ok(ViewScorer { companies, setup, arena: us::Arena::new_in(&setup.executor)?, exact, approximate })
     }
 
     /// Prints how often neighbors in one view share an industry, and how many USearch finds.
@@ -477,10 +539,10 @@ impl<'a> ViewScorer<'a> {
         Value::Accumulator: PartialOrd + Copy,
     {
         find_neighbors_with_numkong(&nk::DotsPackedMatrix::new(rows)?, rows, products, &mut self.exact)?;
-        let index = index_stocks(rows, self.executor)?;
-        find_neighbors_with_usearch(&index, rows, self.executor, &mut self.arena, &mut self.approximate)?;
+        let index = index_stocks(rows, self.setup)?;
+        find_neighbors_with_usearch(&index, rows, self.setup, &mut self.arena, &mut self.approximate)?;
         // Idle threads would otherwise spin
-        self.executor.drain(us::Mood::Parked)?;
+        self.setup.executor.drain(us::Mood::Parked)?;
 
         let [exact, approximate] =
             [&self.exact, &self.approximate].map(|neighbors| 100.0 * same_industry_share(neighbors, self.companies));
@@ -502,7 +564,7 @@ fn random_same_industry_share(companies: &[Company]) -> f64 {
 fn compare_price_views(
     history: &PriceHistory,
     ranks: &mut nk::Matrix<i8>,
-    executor: &us::Executor,
+    setup: &DeviceSetup,
 ) -> AnyResult<us::DenseIndex> {
     let chance = 100.0 * random_same_industry_share(&history.companies);
     println!("{:<34}{:>10}{:>10}{:>10}", "Same industry among 10 neighbors", "NumKong", "USearch", "Recall");
@@ -512,7 +574,7 @@ fn compare_price_views(
     let mut rows = nk::Matrix::<f32>::zeros(ranks.shape())?;
     let mut narrowed = nk::Matrix::<nk::bf16>::zeros(ranks.shape())?;
     let mut products = allocate_product_block(history.companies.len())?;
-    let mut scorer = ViewScorer::new(&history.companies, executor)?;
+    let mut scorer = ViewScorer::new(&history.companies, setup)?;
     fill_rows(year, rows.span(), fill_centered_prices)?;
     nk::cast(rows.as_slice(), narrowed.as_mut_slice())?;
     scorer.print_scores("Covariance of prices", &narrowed, &mut products)?;
@@ -626,6 +688,7 @@ fn print_closest_stocks(
     ranks: &nk::Matrix<i8>,
     companies: &[Company],
     index: &us::DenseIndex,
+    traversal: us::Traversal,
 ) -> AnyResult<()> {
     let is_outside = |key: us::Key| u64::try_from(key).is_ok_and(|row| !held.contains(&(row as usize)));
     let (ranks, _) = ranks.as_slice().as_chunks::<WINDOW_DAYS>();
@@ -634,8 +697,8 @@ fn print_closest_stocks(
     println!("Closest outside stocks, by rank correlation without the market");
     for row in held {
         let ranked = &ranks[*row];
-        let config =
-            us::DenseSearchConfig { predicate: Some(us::Predicate::each(&is_outside)), ..OUTSIDERS_PER_HOLDING.into() };
+        let predicate = Some(us::Predicate::each(&is_outside));
+        let config = us::DenseSearchConfig { predicate, traversal, ..OUTSIDERS_PER_HOLDING.into() };
         let outsiders = index.search(&us::rows(ranked, WINDOW_DAYS)?, config, &mut arena)?.query(0)?;
         let twin = find_closest_holding(*row, held, ranks)?;
         let correlation = measure_rank_correlation(ranked, &ranks[twin])?;
@@ -653,7 +716,8 @@ fn print_closest_stocks(
 }
 
 fn main() -> AnyResult<()> {
-    let Arguments { stocks, equities } = Arguments::parse();
+    let Arguments { stocks, equities, devices, traversal, threads } = Arguments::parse();
+    let setup = open_devices(&devices, traversal, threads)?;
     let companies = load_companies(&equities, &stocks)?;
     let calendar_text = map_file(&stocks.join(CALENDAR_TICKER).with_added_extension("csv"))?;
     // One day more than needed, as the oldest may be the header
@@ -662,22 +726,24 @@ fn main() -> AnyResult<()> {
     if calendar.len() <= PRICES_PER_COMPANY {
         return Err("The calendar is too short".into());
     }
-    let mut pool = fu::ThreadPool::spawn(&fu::Topology::new()?, std::thread::available_parallelism()?.get())?;
+    let threads = if threads == 0 { std::thread::available_parallelism()?.get() } else { threads };
+    let mut pool = fu::ThreadPool::spawn(&fu::Topology::new()?, threads)?;
     let history = load_price_history(&stocks, &calendar, companies, &mut pool)?;
     drop(pool);
     let count = history.companies.len();
     let [first_date, last_date] = [str::from_utf8(calendar[WINDOW_DAYS - 1])?, str::from_utf8(calendar[0])?];
     println!("Comparing {count} companies from {first_date} to {last_date}\n");
 
-    let executor = us::Executor::for_ram(&[], None, 0, 0)?;
     let mut ranks = nk::Matrix::<i8>::zeros(&[count, WINDOW_DAYS])?;
-    let index = compare_price_views(&history, &mut ranks, &executor)?;
+    let index = compare_price_views(&history, &mut ranks, &setup)?;
     compare_trading_delays(&history.prices, &ranks)?;
-    // Few queries need no threads
-    drop(executor);
+
+    // Filters run on the CPU, so copy the index from wherever it was built
+    let mut arena = us::Arena::new_in(&setup.executor)?;
+    let index = us::DenseIndex::load_ram_buffer(index.on(&setup.executor).save_buffer(&mut arena)?.view()?)?;
     while let Some(held) = ask_for_portfolio(&history.companies)? {
         print_portfolio_diversity(&held, &history)?;
-        print_closest_stocks(&held, &ranks, &history.companies, &index)?;
+        print_closest_stocks(&held, &ranks, &history.companies, &index, setup.traversal)?;
     }
     Ok(())
 }

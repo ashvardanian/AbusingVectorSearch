@@ -125,8 +125,11 @@ uv run stocks.py
 On a Mac, the graph can also live on the GPU, which finds nearly all of the exact matches for returns, but misses more of them for raw prices:
 
 ```sh
-uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all stocks.py --device metal
+uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all stocks.py --devices metal:0
 ```
+
+Both versions take the same options.
+Pass `--traversal scan` to compare every company with all others in USearch, instead of walking the graph, and `--threads` to leave some cores free.
 
 The Rust version prints the same tables, needs Rust 1.100, and builds in a few minutes:
 

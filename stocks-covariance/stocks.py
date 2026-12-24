@@ -27,7 +27,7 @@ Expects a `stocks` directory with one CSV of prices per ticker, and `equities.cs
 
 To walk the graph on an Apple GPU, build USearch with its Metal kernels:
 
-    uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all stocks.py --device metal
+    uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all stocks.py --devices metal:0
 
 File: stocks-covariance/stocks.py
 Author: Ash Vardanian
@@ -37,21 +37,26 @@ Date: May 8, 2023
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, NamedTuple
 
 import numkong as nk
 import numpy as np
 import pandas as pd
 import stringzilla as sz
 from numpy.typing import NDArray
-from usearch import Arena, DenseIndex, DenseMetric, Executor, Scalar
+from usearch import Arena, DenseIndex, DenseMetric, Error, Executor, GPUVendor, Scalar, Traversal
 from usearch.keys import keys_to_integers
 
 
-Device = Literal["cpu", "metal"]
-"""Where USearch keeps and walks its graph."""
+TraversalName = Literal["walk", "scan"]
+"""Follow the links of a graph past most rows, or compare a query to all of them."""
+
+TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+
+GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
+"""Prefixes of GPUs in `--devices`."""
 
 WINDOW_DAYS = 256
 """About a year of trading."""
@@ -91,8 +96,7 @@ QUERIES_PER_BLOCK = 256
 """Queries multiplied by all rows at once, to never store all pairs."""
 
 
-@dataclass
-class PriceHistory:
+class PriceHistory(NamedTuple):
     """Companies with an industry number each, and their closing prices as rows of one matrix."""
 
     companies: pd.Series
@@ -190,28 +194,56 @@ def rank_days_by_return(rows: NDArray[np.float32]) -> nk.Tensor:
     return ranks
 
 
-PRICE_VIEWS: dict[str, tuple[Callable[..., None], Callable[[NDArray[np.float32]], nk.Tensor]]] = {
-    "Covariance of prices": (fill_centered_prices, round_to_bf16),
-    "Correlation of returns": (fill_normalized_returns, round_to_bf16),
-    "Correlation without the market": (fill_returns_without_market, round_to_bf16),
-    "Ranks without the market": (fill_returns_without_market, rank_days_by_return),
+PRICE_VIEWS: dict[str, tuple[Callable[..., None], Callable[[NDArray[np.float32]], nk.Tensor], Scalar]] = {
+    "Covariance of prices": (fill_centered_prices, round_to_bf16, Scalar.BF16),
+    "Correlation of returns": (fill_normalized_returns, round_to_bf16, Scalar.BF16),
+    "Correlation without the market": (fill_returns_without_market, round_to_bf16, Scalar.BF16),
+    "Ranks without the market": (fill_returns_without_market, rank_days_by_return, Scalar.I8),
 }
 """Ways to turn the same year of prices into rows and to store them, with names for the table of scores."""
 
 
-def create_stock_index(device: Device, scalar: Scalar) -> DenseIndex:
-    """Create an empty index of inner products in the memory of a device."""
-    if device == "metal":
-        return DenseIndex.init_vram(
-            WINDOW_DAYS, DenseMetric.INNER, scalar, connectivity=GRAPH_CONNECTIVITY, devices=[0]
-        )
-    return DenseIndex.init_ram(WINDOW_DAYS, DenseMetric.INNER, scalar, connectivity=GRAPH_CONNECTIVITY)
+class DeviceSetup(NamedTuple):
+    """What runs the searches, how to make an index they can use, and how a query visits its rows."""
+
+    executor: Executor
+    make_index: Callable[[Scalar], DenseIndex]
+    traversal: Traversal
+    threads: int
 
 
-def index_stocks(rows: nk.Tensor, device: Device, executor: Executor) -> DenseIndex:
+def open_devices(devices: str, traversal: TraversalName, threads: int) -> DeviceSetup:
+    """Start CPU threads, or open GPUs of one vendor by names like `cuda:0,cuda:1`."""
+    # A scan follows no links, so its index gets as few as possible
+    connectivity = GRAPH_CONNECTIVITY if traversal == "walk" else 2
+    if devices == "cpu":
+        executor = Executor.for_ram(threads=threads)
+        # Idle threads would otherwise spin while the files load
+        executor.drain()
+        make_index = partial(DenseIndex.init_ram, WINDOW_DAYS, DenseMetric.INNER, connectivity=connectivity)
+        return DeviceSetup(executor, make_index, TRAVERSALS_BY_NAME[traversal], threads)
+    prefixes, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    vendor = GPU_VENDORS_BY_PREFIX.get(prefixes[0])
+    if vendor is None or len(set(prefixes)) > 1 or not all((number or "0").isdecimal() for number in numbers):
+        raise SystemExit("--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1")
+    if vendor != GPUVendor.NVIDIA and traversal == "scan":
+        raise SystemExit(f"USearch can't scan on {devices} yet, so add --traversal walk")
+    ordinals = [int(number or 0) for number in numbers]
+    try:
+        executor = Executor.for_vram(devices=ordinals)
+    except Error as error:
+        raise SystemExit(f"USearch can't open {devices}: {error}") from None
+    if Arena(executor).describe().vendor != vendor:
+        raise SystemExit(f"USearch wasn't built for {devices}")
+    geometry = (WINDOW_DAYS, DenseMetric.INNER)
+    make_index = partial(DenseIndex.init_vram, *geometry, connectivity=connectivity, devices=ordinals)
+    return DeviceSetup(executor, make_index, TRAVERSALS_BY_NAME[traversal], threads)
+
+
+def index_stocks(rows: nk.Tensor, scalar: Scalar, setup: DeviceSetup) -> DenseIndex:
     """Index rows under their row numbers."""
-    index = create_stock_index(device, Scalar.I8 if rows.dtype == "int8" else Scalar.BF16)
-    index.on(executor).insert(np.arange(len(rows)), rows)
+    index = setup.make_index(scalar)
+    index.on(setup.executor).insert(np.arange(len(rows)), rows)
     return index
 
 
@@ -222,19 +254,20 @@ def drop_query_itself(neighbors: NDArray[np.intp]) -> NDArray[np.intp]:
 
 
 def find_neighbors_with_usearch(
-    index: DenseIndex, executor: Executor, arena: Arena, queries: nk.Tensor
+    index: DenseIndex, setup: DeviceSetup, arena: Arena, queries: nk.Tensor
 ) -> NDArray[np.intp]:
     """Find the closest rows to every query, except for the row with the same number."""
-    matches = index.on(executor).search(queries, NEIGHBORS_PER_QUERY + 1, arena, expansion_factor=GRAPH_EXPANSION)
+    searcher, wanted = index.on(setup.executor), NEIGHBORS_PER_QUERY + 1
+    matches = searcher.search(queries, wanted, arena, traversal=setup.traversal, expansion_factor=GRAPH_EXPANSION)
     return drop_query_itself(keys_to_integers(matches.keys).astype(np.intp))
 
 
-def find_neighbors_with_numkong(rows: nk.Tensor, queries: nk.Tensor) -> NDArray[np.intp]:
+def find_neighbors_with_numkong(rows: nk.Tensor, queries: nk.Tensor, threads: int) -> NDArray[np.intp]:
     """Find the closest rows to every query, except for the row with the same number, by multiplying all pairs."""
     packed = nk.dots_pack(rows)
     neighbors = np.empty((len(queries), NEIGHBORS_PER_QUERY + 1), dtype=np.intp)
     for begin in range(0, len(queries), QUERIES_PER_BLOCK):
-        products = nk.dots_packed(queries[begin : begin + QUERIES_PER_BLOCK], packed, threads=0)
+        products = nk.dots_packed(queries[begin : begin + QUERIES_PER_BLOCK], packed, threads=threads)
         closest = np.argpartition(products, -NEIGHBORS_PER_QUERY - 1, axis=1)[:, -NEIGHBORS_PER_QUERY - 1 :]
         # The partition puts the weakest match first, but `drop_query_itself` expects it last
         neighbors[begin : begin + QUERIES_PER_BLOCK] = closest[:, ::-1]
@@ -254,7 +287,7 @@ def average_rank_correlation(leaders: nk.Tensor, followers: nk.Tensor, neighbors
     return 1 - float(np.mean(distances))
 
 
-def compare_price_views(history: PriceHistory, device: Device, executor: Executor) -> tuple[nk.Tensor, DenseIndex]:
+def compare_price_views(history: PriceHistory, setup: DeviceSetup) -> tuple[nk.Tensor, DenseIndex]:
     """Print how often neighbors share an industry in every view, and keep the last one, of ranks, with its index."""
     industries = history.companies.to_numpy()
     count = len(industries)
@@ -263,16 +296,16 @@ def compare_price_views(history: PriceHistory, device: Device, executor: Executo
     print(f"{'Same industry among 10 neighbors':<34}{'NumKong':>10}{'USearch':>10}{'Recall':>10}")
     print(f"{'Random pairs':<34}{chance:>10.1%}{chance:>10.1%}")
     rows = np.empty((count, WINDOW_DAYS), dtype=np.float32)
-    arena = Arena(executor)
-    stored, index = nk.empty((0, WINDOW_DAYS), dtype="int8"), create_stock_index(device, Scalar.I8)
-    for name, (fill, store) in PRICE_VIEWS.items():
+    arena = Arena(setup.executor)
+    stored, index = nk.empty((0, WINDOW_DAYS), dtype="int8"), setup.make_index(Scalar.I8)
+    for name, (fill, store, scalar) in PRICE_VIEWS.items():
         fill(history.prices, PRICES_PER_COMPANY, rows)
         stored = store(rows)
-        index = index_stocks(stored, device, executor)
-        approximate = find_neighbors_with_usearch(index, executor, arena, stored)
+        index = index_stocks(stored, scalar, setup)
+        approximate = find_neighbors_with_usearch(index, setup, arena, stored)
         # Idle threads would otherwise spin
-        executor.drain()
-        exact = find_neighbors_with_numkong(stored, stored)
+        setup.executor.drain()
+        exact = find_neighbors_with_numkong(stored, stored, setup.threads)
         recall = (approximate[:, :, None] == exact[:, None, :]).any(axis=2).mean()
         exact_share = same_industry_share(exact, industries)
         approximate_share = same_industry_share(approximate, industries)
@@ -280,7 +313,7 @@ def compare_price_views(history: PriceHistory, device: Device, executor: Executo
     return stored, index
 
 
-def compare_trading_delays(prices: NDArray[np.float32], next_followers: nk.Tensor) -> None:
+def compare_trading_delays(prices: NDArray[np.float32], next_followers: nk.Tensor, threads: int) -> None:
     """Print how correlated the best leaders and followers of one year remain in the next one."""
     next_end, end = PRICES_PER_COMPANY, PRICES_PER_COMPANY - WINDOW_DAYS
     rows = np.empty((len(prices), WINDOW_DAYS), dtype=np.float32)
@@ -295,7 +328,7 @@ def compare_trading_delays(prices: NDArray[np.float32], next_followers: nk.Tenso
             leaders = rank_days_by_return(rows)
             fill_returns_without_market(prices, next_end - delay, rows)
             next_leaders = rank_days_by_return(rows)
-        neighbors = find_neighbors_with_numkong(followers, leaders)
+        neighbors = find_neighbors_with_numkong(followers, leaders, threads)
         found = average_rank_correlation(leaders, followers, neighbors)
         kept = average_rank_correlation(next_leaders, next_followers, neighbors)
         print(f"{f'Delay in trading days: {delay}':<36}{found:>10.3f}{kept:>10.3f}")
@@ -326,10 +359,14 @@ def print_portfolio_diversity(
     print(f"swing like {unrelated:.1f} unrelated stocks\n")
 
 
-def print_closest_stocks(held: NDArray[np.intp], ranks: nk.Tensor, tickers: pd.Index, index: DenseIndex) -> None:
+def print_closest_stocks(
+    held: NDArray[np.intp], ranks: nk.Tensor, tickers: pd.Index, index: DenseIndex, traversal: Traversal
+) -> None:
     """Print the closest other holding and the closest outside stocks for every holding."""
     queries = np.take(ranks, held, axis=0)
-    outside = index.search(queries, OUTSIDERS_PER_HOLDING, predicate=lambda key: int(key) not in held)
+    outside = index.search(
+        queries, OUTSIDERS_PER_HOLDING, traversal=traversal, predicate=lambda key: int(key) not in held
+    )
     outsiders = keys_to_integers(outside.keys).astype(np.intp)
     correlations = 1 - np.asarray(nk.cdist(queries, ranks, "angular"))
     among_held = correlations[:, held]
@@ -341,28 +378,29 @@ def print_closest_stocks(held: NDArray[np.intp], ranks: nk.Tensor, tickers: pd.I
         print(f"{tickers[row]:<10}{twin_text:<18}{', '.join(other_texts)}")
 
 
-def main(stocks: Path, equities: Path, device: Device) -> None:
-    """Score the views and the delays, then compare the holdings of a portfolio with each other and the rest."""
+def main(stocks: Path, equities: Path, devices: str, traversal: TraversalName, threads: int) -> None:
+    """Score the price views and the delays, then compare the holdings of a portfolio with each other and the rest."""
+    setup = open_devices(devices, traversal, threads)
     history = load_price_history(stocks, load_companies(equities, stocks))
     print(f"Comparing {len(history.companies)} companies", end=" ")
     print(f"from {history.dates[-WINDOW_DAYS]} to {history.dates[-1]}\n")
 
-    executor = Executor.for_vram(devices=[0]) if device == "metal" else Executor.for_ram()
-    ranks, index = compare_price_views(history, device, executor)
-    compare_trading_delays(history.prices, ranks)
-    if device == "metal":
-        # Metal walks take no Python predicates
-        index = index_stocks(ranks, "cpu", Executor.for_ram())
+    ranks, index = compare_price_views(history, setup)
+    compare_trading_delays(history.prices, ranks, setup.threads)
+    # Filters run on the CPU, so copy the index from wherever it was built
+    index = DenseIndex.load_ram_buffer(index.on(setup.executor).save_buffer())
     while True:
         held = ask_for_portfolio(history.companies.index)
         print_portfolio_diversity(held, history.prices, history.companies.to_numpy())
-        print_closest_stocks(held, ranks, history.companies.index, index)
+        print_closest_stocks(held, ranks, history.companies.index, index, setup.traversal)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description="Expose twin holdings", formatter_class=ArgumentDefaultsHelpFormatter)
     parser.add_argument("--stocks", type=Path, default=Path("stocks"), help="directory with a CSV of prices per ticker")
     parser.add_argument("--equities", type=Path, default=Path("equities.csv"), help="table with industries of tickers")
-    parser.add_argument("--device", choices=get_args(Device), default="cpu", help="where USearch runs")
+    parser.add_argument("--devices", default="cpu", help="where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1")
+    parser.add_argument("--traversal", choices=TRAVERSALS_BY_NAME, default="walk", help="how USearch finds neighbors")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     with suppress(EOFError, KeyboardInterrupt):
         main(**vars(parser.parse_args()))

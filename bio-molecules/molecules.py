@@ -20,7 +20,7 @@ Date: December 24, 2026
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections.abc import Callable
 from functools import partial
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import numkong as nk
 import numpy as np
@@ -28,14 +28,16 @@ import pyarrow.fs as fs
 import pyarrow.parquet as pq
 import stringzilla as sz
 from numpy.typing import NDArray
-from usearch import Arena, DenseIndex, DenseMetric, Executor, GPUVendor, Scalar, Traversal
+from usearch import Arena, DenseIndex, DenseMetric, Error, Executor, GPUVendor, Scalar, Traversal
 from usearch.keys import keys_to_integers
 
 
-TRAVERSALS_BY_NAME = {"scan": Traversal.SCAN, "walk": Traversal.WALK}
-"""Compare a query to every row, or follow the links of a graph past most of them."""
+TraversalName = Literal["walk", "scan"]
+"""Follow the links of a graph past most rows, or compare a query to all of them."""
 
-GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "hip": GPUVendor.AMD, "metal": GPUVendor.APPLE}
+TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+
+GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
 """Prefixes of GPUs in `--devices`."""
 
 MOLECULE_TABLES_PATH = "usearch-molecules/data/example/parquet/0000000000-0001000000"
@@ -97,17 +99,26 @@ class DeviceSetup(NamedTuple):
     traversal: Traversal
 
 
-def open_devices(devices: str, traversal: str, threads: int) -> DeviceSetup:
+def open_devices(devices: str, traversal: TraversalName, threads: int) -> DeviceSetup:
     """Start CPU threads, or open GPUs of one vendor by names like `cuda:0,cuda:1`."""
     if devices == "cpu":
-        return DeviceSetup(Executor.for_ram(threads=threads), DenseIndex.init_ram, TRAVERSALS_BY_NAME[traversal])
-    vendors, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+        executor = Executor.for_ram(threads=threads)
+        # Idle threads would otherwise spin through the download
+        executor.drain()
+        return DeviceSetup(executor, DenseIndex.init_ram, TRAVERSALS_BY_NAME[traversal])
+    prefixes, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    vendor = GPU_VENDORS_BY_PREFIX.get(prefixes[0])
+    if vendor is None or len(set(prefixes)) > 1 or not all((number or "0").isdecimal() for number in numbers):
+        raise SystemExit("--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1")
+    if vendor != GPUVendor.NVIDIA and traversal == "scan":
+        raise SystemExit(f"USearch can't scan on {devices} yet, so add --traversal walk")
     ordinals = [int(number or 0) for number in numbers]
-    executor = Executor.for_vram(devices=ordinals)
-    if {GPU_VENDORS_BY_PREFIX.get(vendor) for vendor in vendors} != {Arena(executor).describe().vendor}:
+    try:
+        executor = Executor.for_vram(devices=ordinals)
+    except Error as error:
+        raise SystemExit(f"USearch can't open {devices}: {error}") from None
+    if Arena(executor).describe().vendor != vendor:
         raise SystemExit(f"USearch wasn't built for {devices}")
-    if "metal" in vendors and traversal == "scan":
-        raise SystemExit("Metal can't scan yet, so add --traversal walk")
     return DeviceSetup(executor, partial(DenseIndex.init_vram, devices=ordinals), TRAVERSALS_BY_NAME[traversal])
 
 
@@ -162,8 +173,9 @@ def print_closest_molecules(library: MoleculeLibrary, row: int) -> None:
         print(f"{name:<12} {other:6}  {1 - distances[other]:8.3f}  {gaps[other]:9.3f}  {library.smiles[other]}")
 
 
-def main(row: int, devices: str, traversal: str, threads: int) -> None:
+def main(row: int, devices: str, traversal: TraversalName, threads: int) -> None:
     """Look up unseen conformers and explore a selected molecule in both representations."""
+    setup = open_devices(devices, traversal, threads)
     print("Reading fingerprints and conformers from USearchMolecules on AWS...", flush=True)
     library, queries, alternatives = load_molecules(1024)
     size = len(library.smiles)
@@ -175,8 +187,6 @@ def main(row: int, devices: str, traversal: str, threads: int) -> None:
     shape = MoleculeView(library.shapes, library.shapes.shape[1], DenseMetric.EUCLIDEAN, Scalar.F16)
     outline = shape._replace(rows=np.ascontiguousarray(library.shapes[:, :12]), dimensions=12)
 
-    # Idle threads would spin through the download, so they start after it
-    setup = open_devices(devices, traversal, threads)
     by_outline = find_neighbors(outline, np.ascontiguousarray(alternatives[:, :12]), setup)
     by_shape = find_neighbors(shape, alternatives, setup)
     by_bonds = find_neighbors(bonds, library.fingerprints[queries], setup)
@@ -190,7 +200,7 @@ if __name__ == "__main__":
         description="Recognize a molecule when it changes shape", formatter_class=ArgumentDefaultsHelpFormatter
     )
     parser.add_argument("--row", type=int, default=0, help="molecule to explore in the first row group")
-    parser.add_argument("--traversal", choices=TRAVERSALS_BY_NAME, default="scan", help="how to find neighbors")
     parser.add_argument("--devices", default="cpu", help="where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1")
+    parser.add_argument("--traversal", choices=TRAVERSALS_BY_NAME, default="scan", help="how to find neighbors")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     main(**vars(parser.parse_args()))

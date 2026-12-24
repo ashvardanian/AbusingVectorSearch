@@ -32,9 +32,12 @@ Date: May 8, 2023
 """
 
 import json
+import os
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import numkong as nk
 import numpy as np
@@ -45,9 +48,17 @@ from rasterio.enums import Resampling
 from rasterio.transform import from_origin
 from rasterio.vrt import WarpedVRT
 from rasterio.warp import transform_bounds
-from usearch import Executor, GeospatialIndex, GeospatialRelation
+from usearch import Arena, Error, Executor, GeospatialIndex, GeospatialRelation, GPUVendor, On, Traversal
 from usearch.keys import keys_to_integers
 
+
+TraversalName = Literal["walk", "scan"]
+"""Follow the links of a graph past most rows, or compare a query to all of them."""
+
+TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
+
+GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD}
+"""Prefixes of GPUs in `--devices`, without Metal, as it has no 64-bit floats for sight lines."""
 
 type Float64Array = NDArray[np.float64]
 """Degrees and meters, as positions on a planet outgrow `float32`."""
@@ -86,9 +97,9 @@ TO_EARTH_CENTERED_METRES = Transformer.from_crs("EPSG:4979", "EPSG:4978")
 class HeightGrid:
     """Heights over evenly spaced latitudes and longitudes, missing where the scan has none."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, threads: int) -> None:
         """Resample a GeoTIFF file from its national projection."""
-        with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"), rasterio.open(path) as file:
+        with rasterio.Env(GDAL_NUM_THREADS=threads), rasterio.open(path) as file:
             west, south, east, north = transform_bounds(file.crs, "EPSG:4326", *file.bounds)
             self.row_step = ROW_STEP_DEGREES
             self.column_step = self.row_step / np.cos(np.radians((south + north) / 2))
@@ -165,9 +176,40 @@ def pad_to_observations(positions: Float64Array) -> Float64Array:
     return observations
 
 
-def index_targets_over_terrain(grid: HeightGrid, targets: Float64Array) -> GeospatialIndex:
-    """Index the targets over a grid of obstacles, which the index reads in place."""
-    index = GeospatialIndex.init_ram(
+class DeviceSetup(NamedTuple):
+    """What runs the searches, how to make an index it can use, and how a query visits the targets."""
+
+    executor: Executor
+    make_index: Callable[..., GeospatialIndex]
+    traversal: Traversal
+
+
+def open_devices(devices: str, traversal: TraversalName, threads: int) -> DeviceSetup:
+    """Start CPU threads, or open GPUs of one vendor by names like `cuda:0,cuda:1`."""
+    if devices == "cpu":
+        return DeviceSetup(Executor.for_ram(threads=threads), GeospatialIndex.init_ram, TRAVERSALS_BY_NAME[traversal])
+    prefixes, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    vendor = GPU_VENDORS_BY_PREFIX.get(prefixes[0])
+    if vendor is None or len(set(prefixes)) > 1 or not all((number or "0").isdecimal() for number in numbers):
+        raise SystemExit(
+            "--devices must be cpu, or GPUs of one vendor like rocm:0 or cuda:0,cuda:1, as Metal lacks 64-bit floats"
+        )
+    if traversal == "scan":
+        raise SystemExit(f"USearch can't scan on {devices} yet, so add --traversal walk")
+    ordinals = [int(number or 0) for number in numbers]
+    try:
+        executor = Executor.for_vram(devices=ordinals)
+    except Error as error:
+        raise SystemExit(f"USearch can't open {devices}: {error}") from None
+    if Arena(executor).describe().vendor != vendor:
+        raise SystemExit(f"USearch wasn't built for {devices}")
+    make_index = partial(GeospatialIndex.init_vram, devices=ordinals)
+    return DeviceSetup(executor, make_index, TRAVERSALS_BY_NAME[traversal])
+
+
+def index_targets_over_terrain(setup: DeviceSetup, grid: HeightGrid, targets: Float64Array) -> On[GeospatialIndex]:
+    """Index the targets over a grid of obstacles, which an index in RAM reads in place."""
+    index = setup.make_index(
         terrain={
             "heights": grid.heights,
             "north_latitude_degrees": grid.north,
@@ -175,17 +217,21 @@ def index_targets_over_terrain(grid: HeightGrid, targets: Float64Array) -> Geosp
             "row_step_degrees": grid.row_step,
             "column_step_degrees": grid.column_step,
         }
-    )
+    ).on(setup.executor)
     index.insert(np.arange(len(targets)), pad_to_observations(targets))
     return index
 
 
 def mark_related_targets(
-    index: GeospatialIndex, executor: Executor, eyes: Float64Array, relation: GeospatialRelation, metres: float
+    index: On[GeospatialIndex],
+    eyes: Float64Array,
+    relation: GeospatialRelation,
+    metres: float,
+    traversal: Traversal,
 ) -> NDArray[np.bool_]:
     """Mark which targets are related to every eye, one row per eye."""
-    pairs = index.on(executor).within(pad_to_observations(eyes), metres=metres, relation=relation)
-    found = np.zeros((len(eyes), len(index)), dtype=np.bool_)
+    pairs = index.within(pad_to_observations(eyes), metres=metres, relation=relation, traversal=traversal)
+    found = np.zeros((len(eyes), index.describe().size), dtype=np.bool_)
     rows = np.repeat(np.arange(len(eyes)), np.diff(np.asarray(pairs.offsets).astype(np.intp)))
     found[rows, keys_to_integers(np.asarray(pairs.keys)).astype(np.intp)] = True
     return found
@@ -228,11 +274,15 @@ def scan_visible_targets(
 
 
 def print_attractions_in_view(
-    index: GeospatialIndex, attractions: list[Attraction], query: Float64Array, metres: float
+    index: On[GeospatialIndex],
+    attractions: list[Attraction],
+    query: Float64Array,
+    metres: float,
+    traversal: Traversal,
 ) -> None:
     """Name the attractions that one observer sees, looking all around or only where a camera points."""
     relation = GeospatialRelation.VISIBLE if np.isnan(query[0, HEADING_COLUMN]) else GeospatialRelation.SEEN
-    matches = index.search(query, len(attractions), metres=metres, relation=relation)[0]
+    matches = index.search(query, len(attractions), metres=metres, relation=relation, traversal=traversal)[0]
     print(f"You see {len(matches)} of {len(attractions)} mapped attractions, looking up to {metres:.0f} m away:")
     for key, distance in matches:
         print(f"- {attractions[int(key)].name}, {distance:.0f} m away")
@@ -256,27 +306,41 @@ def print_precision_and_recall(answers: dict[str, NDArray[np.bool_]], exact: NDA
         print(f"- {title}: {found.sum()} found, {precision:.1%} precision, {recall:.1%} recall")
 
 
-def main(latitude: float, longitude: float, heading: float, field_of_view: float, metres: float) -> None:
+def main(
+    latitude: float,
+    longitude: float,
+    heading: float,
+    field_of_view: float,
+    metres: float,
+    devices: str,
+    traversal: TraversalName,
+    threads: int,
+) -> None:
     """Name the attractions in view, then score such answers from random places against an exact scan."""
-    surface, ground = HeightGrid("surface.tif"), HeightGrid("ground.tif")
+    threads = threads or os.cpu_count() or 1
+    setup = open_devices(devices, traversal, threads)
+    # Idle threads would spin while the files are decoded, and later while the exact scan runs
+    setup.executor.drain()
+    surface, ground = HeightGrid("surface.tif", threads), HeightGrid("ground.tif", threads)
     attractions = load_attractions(Path("attractions.json"), surface)
     cells = np.array([(attraction.row, attraction.column) for attraction in attractions])
     targets = surface.positions(cells[:, 0], cells[:, 1], TARGET_LIFT_METRES)
-    index, hills_index = index_targets_over_terrain(surface, targets), index_targets_over_terrain(ground, targets)
+    index, hills_index = (index_targets_over_terrain(setup, grid, targets) for grid in (surface, ground))
 
     altitude = ground.interpolate(np.array([latitude]), np.array([longitude]))[0] + EYE_HEIGHT_METRES
     query = pad_to_observations(np.array([[latitude, longitude, altitude]]))
     query[0, [HEADING_COLUMN, FIELD_OF_VIEW_COLUMN]] = heading, field_of_view
-    print_attractions_in_view(index, attractions, query, metres)
+    print_attractions_in_view(index, attractions, query, metres, setup.traversal)
 
-    executor = Executor.for_ram()
     eyes = sample_open_places(surface, ground)
+    mark_targets = partial(mark_related_targets, eyes=eyes, metres=metres, traversal=setup.traversal)
     answers = {
         f"{NEIGHBORS_PER_QUERY} nearest by Vincenty": mark_nearest_targets(eyes, targets),
-        "All attractions nearby": mark_related_targets(index, executor, eyes, GeospatialRelation.NEAR, metres),
-        "Not hidden by hills": mark_related_targets(hills_index, executor, eyes, GeospatialRelation.VISIBLE, metres),
-        "Not hidden by anything": mark_related_targets(index, executor, eyes, GeospatialRelation.VISIBLE, metres),
+        "All attractions nearby": mark_targets(index, relation=GeospatialRelation.NEAR),
+        "Not hidden by hills": mark_targets(hills_index, relation=GeospatialRelation.VISIBLE),
+        "Not hidden by anything": mark_targets(index, relation=GeospatialRelation.VISIBLE),
     }
+    setup.executor.drain()
     print_precision_and_recall(answers, scan_visible_targets(surface, eyes, targets, metres))
 
 
@@ -289,4 +353,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--field-of-view", type=float, default=60.0, help="degrees a camera with a heading covers")
     parser.add_argument("--metres", type=float, default=3_000.0, help="how far to look")
+    parser.add_argument("--devices", default="cpu", help="where to search: cpu, or GPUs like cuda:0,cuda:1 or rocm:0")
+    parser.add_argument("--traversal", choices=TRAVERSALS_BY_NAME, default="walk", help="how to look for attractions")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     main(**vars(parser.parse_args()))

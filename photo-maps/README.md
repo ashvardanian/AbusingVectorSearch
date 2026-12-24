@@ -88,6 +88,13 @@ uv run attractions.py 55.9548 -3.1828
 uv run attractions.py 55.9548 -3.1828 --heading 240
 ```
 
+Add `--threads 4` to leave some cores alone, or `--traversal scan` to check attractions one by one instead of walking the graph.
+Both name the same attractions.
+
+NVIDIA and AMD GPUs are picked by name, like `--devices cuda:0,cuda:1` or `--devices rocm:0`, and can only walk for now.
+They need USearch built with `USEARCH_CUDA_ARCH` or `USEARCH_ROCM_ARCH`, and weren't tested yet.
+Apple GPUs have no 64-bit floats, so they can't check sight lines.
+
 ### Data Credits
 
 - Heights come from the [Scottish Public Sector LiDAR](https://remotesensingdata.gov.scot/).

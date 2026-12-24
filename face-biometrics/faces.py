@@ -47,17 +47,17 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 from numpy.typing import NDArray
-from usearch import Arena, DenseIndex, DenseMetric, Executor, GPUVendor, Scalar, Traversal
+from usearch import Arena, DenseIndex, DenseMetric, Error, Executor, GPUVendor, Scalar, Traversal
 from usearch.keys import keys_to_integers
 
 
 FaceFeatures = Literal["embedding", "landmarks"]
 """Descriptions of a face that can be compared."""
 
-TraversalName = Literal["scan", "walk"]
-"""Ways to find the nearest person, exact and approximate."""
+TraversalName = Literal["walk", "scan"]
+"""Follow the links of a graph past most rows, or compare a query to all of them."""
 
-TRAVERSALS_BY_NAME: dict[TraversalName, Traversal] = {"scan": Traversal.SCAN, "walk": Traversal.WALK}
+TRAVERSALS_BY_NAME = {"walk": Traversal.WALK, "scan": Traversal.SCAN}
 GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "metal": GPUVendor.APPLE}
 FEATURE_DIMENSIONS: dict[FaceFeatures, int] = {"embedding": 128, "landmarks": 10}
 FEATURE_METRICS: dict[FaceFeatures, DenseMetric] = {
@@ -100,14 +100,20 @@ def open_devices(devices: str, traversal: TraversalName, threads: int) -> Device
         # Idle threads would spin while the photos are read, so they start later
         start = partial(Executor.for_ram, threads=threads)
         return DeviceSetup([("CPUExecutionProvider", {})], 1, start, DenseIndex.init_ram, TRAVERSALS_BY_NAME[traversal])
-    vendors, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    prefixes, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    vendor = GPU_VENDORS_BY_PREFIX.get(prefixes[0])
+    if vendor is None or len(set(prefixes)) > 1 or not all((number or "0").isdecimal() for number in numbers):
+        raise SystemExit("--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1")
+    if vendor != GPUVendor.NVIDIA and traversal == "scan":
+        raise SystemExit(f"USearch can't scan on {devices} yet, so add --traversal walk")
     ordinals = [int(number or 0) for number in numbers]
-    executor = Executor.for_vram(devices=ordinals)
-    if {GPU_VENDORS_BY_PREFIX.get(vendor) for vendor in vendors} != {Arena(executor).describe().vendor}:
+    try:
+        executor = Executor.for_vram(devices=ordinals)
+    except Error as error:
+        raise SystemExit(f"USearch can't open {devices}: {error}") from None
+    if Arena(executor).describe().vendor != vendor:
         raise SystemExit(f"USearch wasn't built for {devices}")
-    if "metal" in vendors and traversal == "scan":
-        raise SystemExit("Metal can't scan yet, so add --traversal walk")
-    if "metal" in vendors:
+    if vendor == GPUVendor.APPLE:
         providers = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"})]
     else:
         providers = [("CUDAExecutionProvider", {"device_id": str(ordinal)}) for ordinal in ordinals]
@@ -297,7 +303,7 @@ if __name__ == "__main__":
         "--devices", default="cpu", help="where to embed and search: cpu, or GPUs like metal:0 or cuda:0,cuda:1"
     )
     parser.add_argument(
-        "--traversal", choices=get_args(TraversalName), default="scan", help="how to find the nearest person"
+        "--traversal", choices=TRAVERSALS_BY_NAME, default="scan", help="how to find the nearest person"
     )
     parser.add_argument("--threads", type=int, default=0, help="CPU threads, or 0 for all cores")
     main(**vars(parser.parse_args()))

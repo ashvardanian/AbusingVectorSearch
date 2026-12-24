@@ -117,7 +117,7 @@ struct person_t {
     std::size_t first_photo = 0;
     std::size_t photos_count = 0;
 
-    std::size_t last_photo() const { return first_photo + photos_count - 1; }
+    std::size_t last_photo() const noexcept { return first_photo + photos_count - 1; }
 };
 
 /** Photos ordered by person, described by one row of @c vectors each, padded to whole batches. */
@@ -169,23 +169,23 @@ struct device_setup_t {
 
 /** Throws the @p problem if a status of ForkUnion, NumKong or SmashTable reports a failure. */
 template <typename status_type_>
-void require(status_type_ const& status, char const* problem) {
+void require(status_type_ const& status, char const* problem) noexcept(false) {
     if (failed(status)) throw std::runtime_error(problem);
 }
 
-void require(us::status_t status) {
+void require(us::status_t status) noexcept(false) {
     if (status.failed()) throw std::runtime_error(status.note ? status.note : "USearch failed");
 }
 
 template <typename value_type_>
-[[nodiscard]] value_type_ unwrap(us::expected<value_type_> result) {
+[[nodiscard]] value_type_ unwrap(us::expected<value_type_> result) noexcept(false) {
     auto& [value, status] = result;
     require(status);
     return std::move(value);
 }
 
 /** Reads a whole file into a reused buffer, answering if it could. */
-[[nodiscard]] bool read_file(fs::path const& path, bytes_t& bytes) {
+[[nodiscard]] bool read_file(fs::path const& path, bytes_t& bytes) noexcept {
     std::error_code error;
     std::size_t const size = fs::file_size(path, error);
     if (error || st::failed(bytes.resize(st::assume_uninitialized_t {}, size))) return false;
@@ -193,33 +193,33 @@ template <typename value_type_>
     return file && std::fread(bytes.data(), 1, size, file.get()) == size;
 }
 
-[[nodiscard]] sz::string_view_t text_of(bytes_view_t bytes) {
+[[nodiscard]] sz::string_view_t text_of(bytes_view_t bytes) noexcept {
     return {reinterpret_cast<char const*>(bytes.data()), bytes.size()};
 }
 
 /** Shows a table to USearch, whose own view it needs. */
-[[nodiscard]] us::rows_view<float> rows_of(nk::matrix_view<nk::f32_t> rows) {
+[[nodiscard]] us::rows_view<float> rows_of(nk::matrix_view<nk::f32_t> rows) noexcept {
     return {&rows.data()->raw_, rows.extent(0), rows.extent(1), static_cast<std::size_t>(rows.stride_bytes(0))};
 }
 
 /** Shows a tensor to ONNX Runtime, which reads or fills it in place. */
 template <std::size_t rank_>
-[[nodiscard]] Ort::Value onnx_value_of(nk::tensor_span<nk::f32_t, rank_> tensor) {
+[[nodiscard]] Ort::Value onnx_value_of(nk::tensor_span<nk::f32_t, rank_> tensor) noexcept(false) {
     std::array<std::int64_t, rank_> shape;
     for (auto const [axis, extent] : nk::enumerate(shape)) shape[axis] = static_cast<std::int64_t>(tensor.extent(axis));
     return Ort::Value::CreateTensor<float>(Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault),
                                            &tensor.data()->raw_, tensor.numel(), shape.data(), shape.size());
 }
 
-[[nodiscard]] usearch_key_t key_of_person(std::uint64_t person) {
+[[nodiscard]] usearch_key_t key_of_person(std::uint64_t person) noexcept {
     return std::bit_cast<usearch_key_t>(std::array<std::uint64_t, 2> {person});
 }
 
-[[nodiscard]] std::uint64_t person_of_key(usearch_key_t key) {
+[[nodiscard]] std::uint64_t person_of_key(usearch_key_t key) noexcept {
     return std::bit_cast<std::array<std::uint64_t, 2>>(key).front();
 }
 
-[[nodiscard]] std::size_t parse_number(sz::string_view_t text) {
+[[nodiscard]] std::size_t parse_number(sz::string_view_t text) noexcept(false) {
     std::size_t number = 0;
     auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
     if (error != std::errc {} || end != text.data() + text.size())
@@ -229,24 +229,26 @@ template <std::size_t rank_>
 
 #pragma region Devices
 
-[[nodiscard]] std::size_t feature_dimensions(face_features_t features) {
+[[nodiscard]] std::size_t feature_dimensions(face_features_t features) noexcept {
     return features == face_features_t::embedding_k ? embedding_dimensions_k : landmarks_per_face_k * 2;
 }
 
-[[nodiscard]] usearch_traversal_t parse_traversal(sz::string_view_t name) {
+[[nodiscard]] usearch_traversal_t parse_traversal(sz::string_view_t name) noexcept(false) {
     if (name == "scan") return usearch_traversal_scan_k;
     if (name == "walk") return usearch_traversal_walk_k;
     throw std::invalid_argument("--traversal must be scan or walk");
 }
 
-[[nodiscard]] usearch_gpu_vendor_t parse_gpu_vendor(sz::string_view_t name) {
+constexpr char const* devices_problem_k = "--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1";
+
+[[nodiscard]] usearch_gpu_vendor_t parse_gpu_vendor(sz::string_view_t name) noexcept(false) {
     if (name == "cuda") return usearch_gpu_vendor_nvidia_k;
     if (name == "metal") return usearch_gpu_vendor_apple_k;
-    throw std::invalid_argument("--devices must be cpu, or GPUs like metal:0 or cuda:0,cuda:1");
+    throw std::invalid_argument(devices_problem_k);
 }
 
 /** Loads SFace, making its weights constant and its batches @p batch_size faces large. */
-[[nodiscard]] bytes_t load_sface(fs::path const& path, std::size_t batch_size) {
+[[nodiscard]] bytes_t load_sface(fs::path const& path, std::size_t batch_size) noexcept(false) {
     bytes_t bytes;
     onnx::ModelProto model;
     if (!read_file(path, bytes) || !model.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())))
@@ -262,14 +264,14 @@ template <std::size_t rank_>
     return bytes;
 }
 
-void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::SessionOptions& options) {
+void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::SessionOptions& options) noexcept(false) {
     options.SetIntraOpNumThreads(1); // every photo already has its own thread
     require(setup.sessions.push_back(Ort::Session(setup.environment, network.data(), network.size(), options)),
             "Out of memory");
 }
 
 [[nodiscard]] device_setup_t open_cpu(fs::path const& recognizer, usearch_dense_metric_t metric, std::size_t dimensions,
-                                      std::size_t threads) {
+                                      std::size_t threads) noexcept(false) {
     device_setup_t setup;
     setup.executor = unwrap(us::executor_t::for_ram({.threads = threads}));
     require(setup.executor.drain({.mood = usearch_mood_parked_k})); // or they spin while the photos are read
@@ -280,22 +282,39 @@ void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::Session
     return setup;
 }
 
-/** Opens GPUs of one vendor by names like "cuda:0,cuda:1". */
+/** Opens GPUs of one vendor by names like "cuda:0,cuda:1", and only then loads SFace. */
 [[nodiscard]] device_setup_t open_gpus(sz::string_view_t devices, fs::path const& recognizer,
-                                       usearch_dense_metric_t metric, std::size_t dimensions) {
-    device_setup_t setup;
-    setup.batch_size = faces_per_gpu_batch_k;
-    bytes_t const network = load_sface(recognizer, setup.batch_size);
+                                       usearch_dense_metric_t metric, std::size_t dimensions) noexcept(false) {
     usearch_gpu_vendor_t const vendor = parse_gpu_vendor(sz::partition(devices, ":").before);
     st::vector<std::int32_t> ordinals;
     for (sz::string_view_t const device : sz::split(devices, ",")) {
         auto const parts = sz::partition(device, ":");
-        if (parse_gpu_vendor(parts.before) != vendor) throw std::invalid_argument("--devices must share one vendor");
-        auto const ordinal = static_cast<std::int32_t>(parts.after.empty() ? 0 : parse_number(parts.after));
-        require(ordinals.push_back(std::int32_t {ordinal}), "Out of memory");
+        if (parse_gpu_vendor(parts.before) != vendor) throw std::invalid_argument(devices_problem_k);
+        std::size_t const ordinal = parts.after.empty() ? 0 : parse_number(parts.after);
+        require(ordinals.push_back(static_cast<std::int32_t>(ordinal)), "Out of memory");
+    }
 
+    device_setup_t setup;
+    setup.batch_size = faces_per_gpu_batch_k;
+    usearch_vram_options_t const vram {.devices = ordinals.data(), .devices_count = ordinals.size()};
+    auto [executor, status] = us::executor_t::for_vram({.vram = vram});
+    if (status.failed())
+        throw std::runtime_error(std::format("USearch can't open {}: {}", std::string_view {devices}, status.note));
+    setup.executor = std::move(executor);
+    us::arena_t const arena = unwrap(us::arena_t::make({.executor = setup.executor.handle()}));
+    if (unwrap(arena.describe()).vendor != vendor)
+        throw std::runtime_error(std::format("USearch wasn't built for {}", std::string_view {devices}));
+    setup.index = unwrap(us::dense_index_t::init_vram(
+        {.metric = metric, .quantization = usearch_scalar_f16_k, .dimensions = dimensions, .vram = vram}));
+
+    bool const with_metal = vendor == usearch_gpu_vendor_apple_k;
+    std::string_view const provider = with_metal ? "CoreMLExecutionProvider" : "CUDAExecutionProvider";
+    if (!std::ranges::contains(Ort::GetAvailableProviders(), provider))
+        throw std::runtime_error(std::format("ONNX Runtime wasn't built for {}", std::string_view {devices}));
+    bytes_t const network = load_sface(recognizer, setup.batch_size);
+    for (std::int32_t const ordinal : ordinals) {
         Ort::SessionOptions options;
-        if (vendor == usearch_gpu_vendor_apple_k)
+        if (with_metal)
             options.AppendExecutionProvider("CoreML", {{"ModelFormat", "MLProgram"}, {"MLComputeUnits", "CPUAndGPU"}});
         else {
             OrtCUDAProviderOptions cuda;
@@ -304,23 +323,17 @@ void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::Session
         }
         add_sface_session(setup, network, options);
     }
-
-    usearch_vram_options_t const vram {.devices = ordinals.data(), .devices_count = ordinals.size()};
-    setup.executor = unwrap(us::executor_t::for_vram({.vram = vram}));
-    us::arena_t const arena = unwrap(us::arena_t::make({.executor = setup.executor.handle()}));
-    if (unwrap(arena.describe()).vendor != vendor) throw std::runtime_error("USearch wasn't built for these devices");
-    setup.index = unwrap(us::dense_index_t::init_vram(
-        {.metric = metric, .quantization = usearch_scalar_f16_k, .dimensions = dimensions, .vram = vram}));
     return setup;
 }
 
 /** Puts SFace and an empty index on the CPU or GPUs that <tt>--devices</tt> names. */
-[[nodiscard]] device_setup_t open_devices(cxxopts::ParseResult const& arguments, face_features_t features) {
+[[nodiscard]] device_setup_t open_devices(cxxopts::ParseResult const& arguments,
+                                          face_features_t features) noexcept(false) {
     std::string const& devices = arguments["devices"].as<std::string>();
     fs::path const recognizer = arguments["recognizer"].as<std::string>();
     usearch_traversal_t const traversal = parse_traversal(arguments["traversal"].as<std::string>());
     if (devices.starts_with("metal") && traversal == usearch_traversal_scan_k)
-        throw std::invalid_argument("Metal can't scan yet, so add --traversal walk");
+        throw std::invalid_argument(std::format("USearch can't scan on {} yet, so add --traversal walk", devices));
     usearch_dense_metric_t const metric = features == face_features_t::embedding_k ? usearch_dense_metric_angular_k
                                                                                    : usearch_dense_metric_euclidean_k;
     device_setup_t setup = devices == "cpu" ? open_cpu(recognizer, metric, feature_dimensions(features),
@@ -335,13 +348,14 @@ void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::Session
 #pragma region Description
 
 /** The name of the folder a photo is in. */
-[[nodiscard]] sz::string_view_t folder_of_photo(fs::path const& photo) {
+[[nodiscard]] sz::string_view_t folder_of_photo(fs::path const& photo) noexcept {
     auto parts = sz::rsplit(sz::string_view_t {photo.native()}, "/").begin();
     return *++parts;
 }
 
 /** Finds the photos of every person, numbering people by the position of their folder. */
-[[nodiscard]] photo_album_t list_photos(fs::path const& root, face_features_t features, std::size_t batch_size) {
+[[nodiscard]] photo_album_t list_photos(fs::path const& root, face_features_t features,
+                                        std::size_t batch_size) noexcept(false) {
     photo_album_t album;
     for (fs::directory_entry const& entry :
          fs::recursive_directory_iterator(root, fs::directory_options::follow_directory_symlink))
@@ -365,7 +379,7 @@ void add_sface_session(device_setup_t& setup, bytes_view_t network, Ort::Session
 }
 
 /** Turns the @p face upright, and writes its red, green and blue planes straight into the batch. */
-void write_upright_face(face_describer_t& describer, cv::Mat const& face, std::size_t place) {
+void write_upright_face(face_describer_t& describer, cv::Mat const& face, std::size_t place) noexcept(false) {
     describer.aligner->alignCrop(describer.image, face, describer.upright);
     std::array<int, 4> const shape {1, 3, upright_face_side_pixels_k, upright_face_side_pixels_k};
     cv::Mat planes(shape.size(), shape.data(), CV_32F, describer.batch.row(place).data());
@@ -373,7 +387,7 @@ void write_upright_face(face_describer_t& describer, cv::Mat const& face, std::s
 }
 
 /** Centers the landmarks, turns the eyes level, and scales the vector to unit length. */
-void normalize_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector) {
+void normalize_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector) noexcept(false) {
     std::array<std::complex<float>, landmarks_per_face_k> points;
     for (auto const [point, place] : nk::enumerate(points)) {
         float const* coordinates = face.ptr<float>() + 4 + point * 2; // after the box
@@ -395,7 +409,7 @@ void normalize_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector)
 /** Prepares or describes the most central face, as people in the background may be larger. */
 [[nodiscard]] photo_outcome_t describe_face(face_describer_t& describer, fs::path const& photo,
                                             face_features_t features, nk::vector_span<nk::f32_t> vector,
-                                            std::size_t place) {
+                                            std::size_t place) noexcept(false) {
     if (!read_file(photo, describer.file)) return photo_outcome_t::failed_k;
     cv::Mat const encoded(1, static_cast<int>(describer.file.size()), CV_8U, describer.file.data());
     if (cv::imdecode(encoded, cv::IMREAD_COLOR, &describer.image).empty()) return photo_outcome_t::failed_k;
@@ -406,7 +420,7 @@ void normalize_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector)
 
     cv::Point2f const middle(static_cast<float>(describer.image.cols) / 2,
                              static_cast<float>(describer.image.rows) / 2);
-    auto offset_from_center = [&](int face) {
+    auto offset_from_center = [&](int face) noexcept(false) {
         float const* box = describer.faces.ptr<float>(face); // left, top, width, height
         return std::hypot(box[0] + box[2] / 2 - middle.x, box[1] + box[3] / 2 - middle.y);
     };
@@ -418,7 +432,8 @@ void normalize_landmarks(cv::Mat const& face, nk::vector_span<nk::f32_t> vector)
 }
 
 /** Embeds a whole batch of faces, writing straight into their rows of @p vectors. */
-void embed_faces(face_describer_t& describer, Ort::Session& session, nk::matrix_span<nk::f32_t> vectors) {
+void embed_faces(face_describer_t& describer, Ort::Session& session,
+                 nk::matrix_span<nk::f32_t> vectors) noexcept(false) {
     char const *const input = "data", *const output = "fc1";
     Ort::Value const faces = onnx_value_of(describer.batch.span());
     Ort::Value embeddings = onnx_value_of(vectors);
@@ -427,7 +442,7 @@ void embed_faces(face_describer_t& describer, Ort::Session& session, nk::matrix_
 
 /** Describes all photos, failing if any can't be read. */
 void describe_photos(photo_album_t& album, face_features_t features, device_setup_t& setup,
-                     std::span<face_describer_t> describers, fu::pool_t& pool) {
+                     std::span<face_describer_t> describers, fu::pool_t& pool) noexcept(false) {
     auto const describe_batch = [&](std::size_t batch, fu::thread_in_domain_t at) noexcept {
         std::size_t const first = batch * setup.batch_size;
         std::size_t const last = std::min(first + setup.batch_size, album.photos.size());
@@ -461,7 +476,7 @@ void describe_photos(photo_album_t& album, face_features_t features, device_setu
 
 /** Stores the first photos of everyone with more than one, under their person, and counts them. */
 [[nodiscard]] std::size_t enroll_people(device_setup_t const& setup, photo_album_t const& album,
-                                        std::size_t photos_per_person) {
+                                        std::size_t photos_per_person) noexcept(false) {
     st::vector<usearch_key_t> keys;
     auto [vectors, status] = nk::matrix<nk::f32_t>::zeros({album.photos.size(), album.vectors.extent(1)});
     require(status, "Out of memory");
@@ -479,7 +494,7 @@ void describe_photos(photo_album_t& album, face_features_t features, device_setu
 
 /** Finds the nearest enrolled person to every photo in the album. */
 [[nodiscard]] st::vector<nearest_person_t> find_nearest_people(device_setup_t const& setup,
-                                                               photo_album_t const& album) {
+                                                               photo_album_t const& album) noexcept(false) {
     us::arena_t arena = unwrap(us::arena_t::make({.executor = setup.executor.handle()}));
     usearch_matches_view_t const matches = unwrap(
         setup.index.on(setup.executor)
@@ -494,14 +509,14 @@ void describe_photos(photo_album_t& album, face_features_t features, device_setu
     return nearest_people;
 }
 
-void print_share(char const* what, std::size_t part, std::size_t whole) {
+void print_share(char const* what, std::size_t part, std::size_t whole) noexcept(false) {
     std::println("{:<42} {:>5} of {:>5}  {:6.2f}%", what, part, whole,
                  100 * static_cast<double>(part) / static_cast<double>(whole));
 }
 
 /** Prints how often known people are named and strangers are turned away. */
 void score_identification(photo_album_t const& album, std::span<nearest_person_t const> nearest_people,
-                          std::size_t enrolled) {
+                          std::size_t enrolled) noexcept(false) {
     // Every other stranger chooses the threshold, and the rest test it
     st::vector<double> calibration, test;
     for (person_t const& person : album.people) {
@@ -537,7 +552,8 @@ void score_identification(photo_album_t const& album, std::span<nearest_person_t
 #pragma region Verification
 
 /** Finds photo @p number of the person whose photos are in @p folder. */
-[[nodiscard]] std::size_t locate_photo(photo_album_t const& album, sz::string_view_t folder, sz::string_view_t number) {
+[[nodiscard]] std::size_t locate_photo(photo_album_t const& album, sz::string_view_t folder,
+                                       sz::string_view_t number) noexcept(false) {
     person_t const* person = std::ranges::lower_bound(album.people, folder, {}, &person_t::folder);
     std::size_t const parsed = parse_number(number);
     if (person == album.people.end() || person->folder != folder || !parsed || parsed > person->photos_count)
@@ -546,7 +562,8 @@ void score_identification(photo_album_t const& album, std::span<nearest_person_t
 }
 
 /** Reads tab-separated lines like "a 1 2" for one person, or "a 1 b 2" for two. */
-[[nodiscard]] st::vector<photo_pair_t> read_photo_pairs(photo_album_t const& album, fs::path const& path) {
+[[nodiscard]] st::vector<photo_pair_t> read_photo_pairs(photo_album_t const& album,
+                                                        fs::path const& path) noexcept(false) {
     bytes_t bytes;
     if (!read_file(path, bytes)) throw std::runtime_error("Can't read the pairs");
     st::vector<photo_pair_t> pairs;
@@ -565,7 +582,7 @@ void score_identification(photo_album_t const& album, std::span<nearest_person_t
 }
 
 /** Compares the faces of every pair. */
-void compare_photo_pairs(photo_album_t const& album, std::span<photo_pair_t> pairs) {
+void compare_photo_pairs(photo_album_t const& album, std::span<photo_pair_t> pairs) noexcept(false) {
     for (photo_pair_t& pair : pairs) {
         if (album.outcomes[pair.first] != photo_outcome_t::described_k) continue;
         if (album.outcomes[pair.second] != photo_outcome_t::described_k) continue;
@@ -576,19 +593,19 @@ void compare_photo_pairs(photo_album_t const& album, std::span<photo_pair_t> pai
     }
 }
 
-[[nodiscard]] std::size_t count_pairs_told_apart(std::span<photo_pair_t const> pairs, double threshold) {
+[[nodiscard]] std::size_t count_pairs_told_apart(std::span<photo_pair_t const> pairs, double threshold) noexcept {
     auto const told_apart = std::ranges::count_if(
         pairs, [&](photo_pair_t const& pair) { return (pair.distance < threshold) == pair.same_person; });
     return static_cast<std::size_t>(told_apart);
 }
 
 /** Prints the accuracy of the official test, choosing each fold's threshold on the other ones. */
-void score_verification(std::span<photo_pair_t const> pairs) {
+void score_verification(std::span<photo_pair_t const> pairs) noexcept(false) {
     std::size_t const fold_size = pairs.size() / verification_folds_k;
     std::size_t told_apart = 0;
     for (std::size_t fold = 0; fold != verification_folds_k; ++fold) {
         std::span<photo_pair_t const> const held_out = pairs.subspan(fold * fold_size, fold_size);
-        auto told_apart_elsewhere = [&](double threshold) {
+        auto told_apart_elsewhere = [&](double threshold) noexcept {
             return count_pairs_told_apart(pairs, threshold) - count_pairs_told_apart(held_out, threshold);
         };
         auto thresholds = std::views::iota(0, 1000) | std::views::transform([](int step) { return 1 - step / 1000.0; });
@@ -599,7 +616,7 @@ void score_verification(std::span<photo_pair_t const> pairs) {
 
 #pragma endregion Verification
 
-[[nodiscard]] cxxopts::Options describe_arguments() {
+[[nodiscard]] cxxopts::Options describe_arguments() noexcept(false) {
     cxxopts::Options options("faces", "Find the person in a new photo, or say that they are a stranger.");
     cxxopts::OptionAdder add = options.add_options();
     add("photos", "Folder with one folder of photos per person", cxxopts::value<std::string>()->default_value("lfw"));
@@ -621,7 +638,7 @@ void score_verification(std::span<photo_pair_t const> pairs) {
     return options;
 }
 
-[[nodiscard]] face_features_t parse_features(sz::string_view_t name) {
+[[nodiscard]] face_features_t parse_features(sz::string_view_t name) noexcept(false) {
     if (name == "embedding") return face_features_t::embedding_k;
     if (name == "landmarks") return face_features_t::landmarks_k;
     throw std::invalid_argument("--features must be embedding or landmarks");
@@ -629,7 +646,8 @@ void score_verification(std::span<photo_pair_t const> pairs) {
 
 /** Loads one copy of the detector on every thread of the @p pool. */
 [[nodiscard]] st::vector<face_describer_t> make_face_describers(cxxopts::ParseResult const& arguments,
-                                                                std::size_t batch_size, fu::pool_t& pool) {
+                                                                std::size_t batch_size,
+                                                                fu::pool_t& pool) noexcept(false) {
     cv::setNumThreads(1); // every photo already has its own thread
     std::string const& detector = arguments["detector"].as<std::string>();
     float const confidence = arguments["confidence"].as<float>();
@@ -658,7 +676,7 @@ void score_verification(std::span<photo_pair_t const> pairs) {
 
 /** Lists and describes the photos, stopping its threads before USearch needs its own. */
 [[nodiscard]] photo_album_t load_photo_album(cxxopts::ParseResult const& arguments, face_features_t features,
-                                             device_setup_t& setup) {
+                                             device_setup_t& setup) noexcept(false) {
     photo_album_t album = list_photos(arguments["photos"].as<std::string>(), features, setup.batch_size);
     fu::topology_t topology;
     require(topology.harvest(), "Can't inspect the CPU");
@@ -671,7 +689,7 @@ void score_verification(std::span<photo_pair_t const> pairs) {
     return album;
 }
 
-void run(cxxopts::ParseResult const& arguments) {
+void run(cxxopts::ParseResult const& arguments) noexcept(false) {
     face_features_t const features = parse_features(arguments["features"].as<std::string>());
     device_setup_t setup = open_devices(arguments, features);
     photo_album_t const album = load_photo_album(arguments, features, setup);
