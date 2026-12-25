@@ -98,7 +98,7 @@ The sample has no binding measurements, so the demo cannot tell you whether two 
 | Bonds           | USearch v3 | 2.98 s |  44.5 ms |     100.00% | 137.2 ms |      99.80% |
 
 > Apple M5 Pro, 6 CPU threads, 1,024 queries per batch, connectivity 32, insertion expansion 128 and search expansion 256.
-> Medians of 3 alternating runs of USearch v2.26.6 and v3.0.0rc1 on a busy machine, timing warm searches separately from each build.
+> Searches are timed separately from each build.
 
 [NumKong](https://github.com/ashvardanian/NumKong) scored every pair independently with its packed kernels.
 Recall@10 credits returned neighbors at least as close as the tenth exact one, including ties and excluding the query itself for fingerprints.

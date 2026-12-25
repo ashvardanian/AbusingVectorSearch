@@ -10,6 +10,10 @@ The input is synthetic: measurements of a few hundred orthogonal signals, with a
 So the product without noise is known: one for two measurements of the same signal, and zero for all others.
 Every way to multiply is compared with it over all entries of `C`, where missing ones count as zeros.
 
+The README shows how to build it with Pixi and CMake:
+
+    build_release/matmul_mojo --right-rows 200000 --dtype f16
+
 File: sparse-matmul/matmul.mojo
 Author: Ash Vardanian
 Date: December 24, 2026

@@ -11,9 +11,12 @@ A clip and a video are both bags of frames, of any size, and MaxSim compares the
 it finds the best match of every frame of the clip within each video, and adds those up.
 As a baseline, `--method votes` only lets each frame vote for the video of its nearest frame.
 
+    uv run clips.py
+    uv run clips.py --clip viral.mp4
+
 To search on an Apple GPU, build USearch with its Metal kernels:
 
-    uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all clips.py --device gpu
+    uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all clips.py --devices metal:0
 
 Pass `--clip` to trace a video file of your own, or skip it to score clips damaged in all ways listed in `CLIP_DAMAGES`.
 Every fourth video stays out of the index, and its clips should match nothing.
@@ -43,7 +46,7 @@ from av.filter import Graph
 from av.video.frame import PictureType
 from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
-from usearch import DenseIndex, DenseMetric, Executor, On, Scalar
+from usearch import Arena, DenseIndex, DenseMetric, Error, Executor, GPUVendor, On, Scalar
 from usearch.keys import keys_to_integers
 
 
@@ -53,8 +56,8 @@ type PictureSigns = NDArray[np.int8]
 MatchingMethod = Literal["maxsim", "votes"]
 """Ways for the frames of a clip to agree on a video."""
 
-Device = Literal["cpu", "gpu"]
-"""Processors that can hold and search the index."""
+GPU_VENDORS_BY_PREFIX = {"cuda": GPUVendor.NVIDIA, "rocm": GPUVendor.AMD, "metal": GPUVendor.APPLE}
+"""Prefixes of GPUs in `--devices`."""
 
 PICTURE_SIDE = 8
 """Pictures are squares of gray pixels."""
@@ -225,13 +228,24 @@ def write_clips(path: Path, seconds: float, directory: Path) -> None:
         write_clip(path, start, {names[damage]: filters.format(**crop) for damage, filters in CLIP_DAMAGES.items()})
 
 
-def open_picture_index(device: Device) -> tuple[Executor, On[DenseIndex]]:
-    """Create an empty index, and the threads or the GPU that will drive it."""
-    if device == "cpu":
+def open_picture_index(devices: str) -> tuple[Executor, On[DenseIndex]]:
+    """Create an empty index, and the CPU threads or GPUs of one vendor that will drive it."""
+    if devices == "cpu":
         executor = Executor.for_ram()
         return executor, DenseIndex.init_ram(SIGNS_PER_PICTURE, DenseMetric.INNER, Scalar.I8).on(executor)
-    executor = Executor.for_vram(devices=[0])
-    return executor, DenseIndex.init_vram(SIGNS_PER_PICTURE, DenseMetric.INNER, Scalar.I8, devices=[0]).on(executor)
+    prefixes, _, numbers = zip(*(name.partition(":") for name in devices.split(",")), strict=True)
+    vendor = GPU_VENDORS_BY_PREFIX.get(prefixes[0])
+    if vendor is None or len(set(prefixes)) > 1 or not all((number or "0").isdecimal() for number in numbers):
+        raise SystemExit("--devices must be cpu, or GPUs of one vendor like metal:0 or cuda:0,cuda:1")
+    ordinals = [int(number or 0) for number in numbers]
+    try:
+        executor = Executor.for_vram(devices=ordinals)
+    except Error as error:
+        raise SystemExit(f"USearch can't open {devices}: {error}") from None
+    if Arena(executor).describe().vendor != vendor:
+        raise SystemExit(f"USearch wasn't built for {devices}")
+    index = DenseIndex.init_vram(SIGNS_PER_PICTURE, DenseMetric.INNER, Scalar.I8, devices=ordinals)
+    return executor, index.on(executor)
 
 
 def judge_ranking(ranked: Sequence[tuple[int, float]]) -> ClipMatch:
@@ -298,13 +312,13 @@ def main(
     frames_per_second: int,
     frames_per_clip: int,
     method: MatchingMethod,
-    device: Device,
+    devices: str,
 ) -> None:
     """Index whole videos, then trace one `clip`, or count how many damaged ones find their source."""
     paths = sorted(videos.glob("*.webm"))
     read_video = partial(read_pictures_of_file, filters=PICTURE_FILTERS, frames_per_second=frames_per_second)
     read_clip = partial(read_pictures_of_file, filters=PICTURE_FILTERS[:1], frames_per_second=frames_per_second)
-    executor, index = open_picture_index(device)
+    executor, index = open_picture_index(devices)
     packed: dict[int, nk.PackedMatrix] = {}
     seconds: list[float] = []
     # PyAV filters under the interpreter's lock, so threads would wait for each other
@@ -317,7 +331,7 @@ def main(
             index.insert(np.full(len(signs), video, dtype=np.int64), signs)
             # Idle threads would spin, while the decoders need the cores
             executor.drain()
-        if device == "gpu":
+        if devices != "cpu":
             # Still scenes repeat one picture, and the GPU leaves such groups cut off from the graph
             for _ in range(GRAPH_REFINEMENTS):
                 index.refine()
@@ -372,5 +386,5 @@ if __name__ == "__main__":
     parser.add_argument(
         "--method", choices=get_args(MatchingMethod), default="maxsim", help="how frames agree on a video"
     )
-    parser.add_argument("--device", choices=get_args(Device), default="cpu", help="where to search")
+    parser.add_argument("--devices", default="cpu", help="where to search: cpu, or GPUs like metal:0 or cuda:0,cuda:1")
     main(**vars(parser.parse_args()))

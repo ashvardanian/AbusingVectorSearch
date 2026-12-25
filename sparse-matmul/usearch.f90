@@ -1,5 +1,9 @@
 !> The part of USearch's C interface that external-memory products need.
 !> Every component has a default, so a constructor names only the arguments it sets, like C's designators.
+!>
+!> File: sparse-matmul/usearch.f90
+!> Author: Ash Vardanian
+!> Date: December 24, 2026
 module usearch
     use, intrinsic :: iso_c_binding, only: c_funptr, c_int, c_null_funptr, c_null_ptr, c_ptr, c_size_t
     implicit none (type, external)

@@ -8,6 +8,11 @@
  *
  *  - USearch folds the case, stores the texts, and walks a graph over them, comparing windows.
  *  - StringZilla finds every window of the quote in a post in one pass, to show what matched.
+ *
+ *  @code{.sh}
+ *  emcmake cmake -B build_release -G Ninja && cmake --build build_release --target quotes
+ *  python3 -m http.server --bind 127.0.0.1 --directory build_release
+ *  @endcode
  */
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uint8_t`, `std::uint64_t`

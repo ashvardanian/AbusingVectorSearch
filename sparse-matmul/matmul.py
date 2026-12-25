@@ -16,6 +16,9 @@ Every way to multiply has two errors, both against NumKong's products of `f64` r
 To multiply `f32` rows from your own files in the `fbin` format, pass both `--left` and `--right`.
 Nobody knows their product without noise, so the first error is against the product of the same rows, too.
 
+    uv run matmul.py
+    uv run matmul.py --left query.10K.fbin --right base.1M.fbin
+
 To use a GPU, build both libraries with its kernels, as the README shows, and add `--devices metal:0` or `cuda:0`.
 
 File: sparse-matmul/matmul.py

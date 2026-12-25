@@ -15,6 +15,9 @@ Two sets of bits compete, neither seeing the themes that Lichess gave the puzzle
 
 Expects the CC0 puzzles of Lichess, about 1.2 GB once unpacked with `zstd -d`: https://database.lichess.org/#puzzles
 
+    uv run chess.py
+    uv run chess.py --metric attack-overlap --count 200000
+
 File: chess-positions/chess.py
 Author: Ash Vardanian
 Date: December 23, 2026

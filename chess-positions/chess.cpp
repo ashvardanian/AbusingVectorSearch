@@ -66,6 +66,11 @@
  *  NumKong keeps the neighbors, StringZilla splits the file, and ForkUnion spreads the work.
  *  Expects the CC0 puzzles of Lichess, about 1.2 GB once unpacked with <tt>zstd -d</tt>.
  *
+ *  @code{.sh}
+ *  cmake -B build_release && cmake --build build_release --target chess
+ *  build_release/chess --count 200000 --metric capture-threats
+ *  @endcode
+ *
  *  @see Lichess Puzzles: https://database.lichess.org/#puzzles
  *  @see Static Exchange Evaluation: https://www.chessprogramming.org/Static_Exchange_Evaluation
  */

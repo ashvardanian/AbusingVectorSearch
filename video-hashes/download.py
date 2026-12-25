@@ -4,6 +4,8 @@ Commons already keeps a 240p copy of most videos, which is plenty for a perceptu
 The category is read from its oldest entry, so new uploads only append to the list and reruns resume where they stopped.
 Every video keeps its own license, so `videos.csv` lists it next to the author and the page to credit.
 
+    uv run download.py
+
 File: video-hashes/download.py
 Author: Ash Vardanian
 Date: December 23, 2026

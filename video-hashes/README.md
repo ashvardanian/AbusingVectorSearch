@@ -156,7 +156,7 @@ uv run clips.py --clip viral.mp4
 An Apple GPU runs the same searches, once USearch is built with its Metal kernels:
 
 ```sh
-uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all clips.py --device gpu
+uv run --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all clips.py --devices metal:0
 ```
 
 About half of the videos are in the public domain, and most others are under Creative Commons licenses, some of which ask to share alike.

@@ -21,6 +21,11 @@
  *  Expects unpacked CSR files of the BigANN sparse track, like SPLADE embeddings of MS MARCO, which
  *  are free for non-commercial use.
  *
+ *  @code{.sh}
+ *  cmake -B build_release && cmake --build build_release --target matmul
+ *  build_release/matmul --left queries.dev.csr --right base_small.csr --expansion 16,32,64
+ *  @endcode
+ *
  *  @see Rows of B: https://storage.googleapis.com/ann-challenge-sparse-vectors/csr/base_small.csr.gz
  *  @see Rows of A: https://storage.googleapis.com/ann-challenge-sparse-vectors/csr/queries.dev.csr.gz
  */
@@ -456,9 +461,9 @@ void print_product(product_report_t const& product, product_report_t const& exac
     double const rows_multiplied = static_cast<double>(rows);
     double const distances_per_row = static_cast<double>(product.distances) / rows_multiplied;
     double const recall = static_cast<double>(product.matches) / static_cast<double>(rows * largest_entries_per_row_k);
-    std::println("{:>10.1f}%{:>13.1f}%{:>12.2f}%{:>15.0f}{:>10.0f}", 100 * recall,
-                 100 * product.squares / exact.squares, 100 * distances_per_row / static_cast<double>(columns),
-                 distances_per_row, rows_multiplied / seconds);
+    std::println("{:>12.0f}{:>11.2f}%{:>12.1f}%{:>14.1f}%{:>10.0f}", distances_per_row,
+                 100 * distances_per_row / static_cast<double>(columns), 100 * recall,
+                 100 * product.squares / exact.squares, rows_multiplied / seconds);
 }
 
 int main(int argc, char** argv) try {
@@ -466,7 +471,7 @@ int main(int argc, char** argv) try {
     cxxopts::OptionAdder add_option = options.add_options();
     add_option("left", "CSR file with A", cxxopts::value<std::string>()->default_value("queries.dev.csr"));
     add_option("right", "CSR file with B", cxxopts::value<std::string>()->default_value("base_small.csr"));
-    add_option("expansion", "Candidates that walks keep, separated by commas",
+    add_option("expansion", "Lengths of the walks, separated by commas",
                cxxopts::value<std::vector<std::size_t>>()->default_value("16,32,64,128,256,512"));
     add_option("threads", "CPU threads, 0 for all cores", cxxopts::value<std::size_t>()->default_value("0"));
     add_option("help", "Print this help");
@@ -501,13 +506,13 @@ int main(int argc, char** argv) try {
     std::println("Transposed B in {:.2f} s, and built the graph in {:.1f} s on {} threads\n", transposed_seconds,
                  built_seconds, pool.threads_count());
 
-    std::println("Candidates Recall@10  Captured ‖C‖²  Computed C  Distances/row    Rows/s");
-    std::print("{:<10}", "exact");
+    std::println("Way                  Entries/row  Computed C  Ten largest  Captured ‖C‖²    Rows/s");
+    std::print("{:<20}", "Gustavson");
     print_product(exact.report, exact.report, a.rows_count(), b.rows_count(), exact_seconds);
     for (std::size_t const expansion : expansions) {
         start = steady_clock_t::now();
         product_report_t const sampled = multiply_through_graph(a, index, expansion, exact.top_rows, workers, pool);
-        std::print("{:<10}", expansion);
+        std::print("USearch, walk {:<6}", expansion);
         print_product(sampled, exact.report, a.rows_count(), b.rows_count(), seconds_since(start));
     }
     return EXIT_SUCCESS;
